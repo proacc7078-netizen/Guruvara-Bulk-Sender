@@ -37,7 +37,7 @@ async function main() {
 
   const SRC_DELIVERY = h.src(path.join(h.REPO_ROOT, 'apps/server/src/services/executionDelivery.service.ts'));
   const SRC_PROVIDER = h.src(path.join(h.REPO_ROOT, 'apps/server/src/services/whatsapp/whatsappProvider.ts'));
-  const SRC_PROVIDER2 = h.src(path.join(h.REPO_ROOT, 'apps/server/src/services/whatsapp/provider.ts'));
+  const SRC_PROVIDER2 = h.src(path.join(h.REPO_ROOT, 'apps/server/src/services/whatsapp/whatsappProvider.ts'));
   const SRC_GATE = h.src(path.join(h.REPO_ROOT, 'apps/server/src/services/whatsapp/openwaConfig.ts'));
   const SRC_INDEX = h.src(path.join(h.REPO_ROOT, 'apps/server/src/services/whatsapp/index.ts'));
   const SRC_WORKER = h.src(path.join(h.REPO_ROOT, 'apps/server/src/services/executionQueueWorker.ts'));
@@ -67,7 +67,7 @@ async function main() {
   function loadSingleton() {
     const cfgMod = h.fresh('services/whatsapp/config.js');
     const provMod = h.fresh('services/whatsapp/whatsappProvider.js');
-    try { provMod.resetWhatsAppAdapter(); } catch {}
+    try { provMod.resetWhatsAppAdapter(); } catch { }
     const cfg2 = h.fresh('services/whatsapp/config.js');
     const prov2 = h.fresh('services/whatsapp/whatsappProvider.js');
     void cfgMod; void cfg2;

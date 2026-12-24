@@ -1,5 +1,7 @@
 import { Request, Response } from 'express';
 import { prisma } from '../config/db';
+import { IST_OFFSET_MS, isScheduleDeadlinePassed } from '../utils/istDeadline.util';
+import { getProviderHealthSnapshot } from '../services/providerHealth.service';
 
 /**
  * GET /api/dashboard
@@ -14,7 +16,11 @@ export const getDashboardSummary = async (req: Request, res: Response) => {
     // the rest of the app renders dates. The window is inclusive/exclusive so a
     // row is counted exactly once.
     const now = new Date();
-    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    // Calendar-day "today" statistics are computed in Asia/Kolkata (IST) so the
+    // dashboard day matches the same-day IST execution deadline semantics.
+    const istNowMs = now.getTime() + IST_OFFSET_MS;
+    const istDayStartMs = Math.floor(istNowMs / 86400000) * 86400000;
+    const startOfToday = new Date(istDayStartMs - IST_OFFSET_MS);
     const startOfTomorrow = new Date(startOfToday.getTime() + 24 * 60 * 60 * 1000);
 
     const [
@@ -27,6 +33,7 @@ export const getDashboardSummary = async (req: Request, res: Response) => {
       failedToday,
       nextSchedule,
       recentActivity,
+      activeExecutions,
     ] = await Promise.all([
       prisma.recipient.count(),
       prisma.recipient.count({ where: { status: 'ACTIVE' } }),
@@ -68,20 +75,236 @@ export const getDashboardSummary = async (req: Request, res: Response) => {
           execution: { select: { id: true, campaign: { select: { name: true } } } },
         },
       }),
+      // Active campaign executions with their recipients, used to build the
+      // per-execution progress and delivery funnel sections of the dashboard.
+      prisma.campaignExecution.findMany({
+        select: {
+          id: true,
+          campaign: { select: { name: true } },
+          recipients: {
+            select: {
+              executionId: true,
+              recipientId: true,
+              status: true,
+              sentAt: true,
+            },
+          },
+        },
+      }),
     ]);
 
-    return res.json({
-      success: true,
-      data: {
-        generatedAt: now.toISOString(),
-        today: {
-          from: startOfToday.toISOString(),
-          to: startOfTomorrow.toISOString(),
-        },
-        totals: { totalRecipients, activeRecipients, scheduledCampaigns },
-        todayCounts: { sentToday, deliveredToday, readToday, failedToday },
-        nextScheduledCampaign: nextSchedule
-          ? {
+  // === Campaign execution progress per active execution ===
+  const executionProgress = activeExecutions.map((exec) => {
+    const recipients = exec.recipients;
+    const total = recipients.length;
+    const pending = recipients.filter((r) => r.status === 'PENDING').length;
+    const inFlight = recipients.filter((r) => r.status === 'SENDING').length;
+    const sent = recipients.filter((r) => r.status === 'SENT').length;
+    const delivered = recipients.filter((r) => r.status === 'DELIVERED').length;
+    const read = recipients.filter((r) => r.status === 'READ').length;
+    const failed = recipients.filter((r) => r.status === 'FAILED').length;
+    const uncertain = recipients.filter((r) => r.status === 'UNCERTAIN').length;
+    const ambiguous = recipients.filter((r) => r.status === 'AMBIGUOUS').length;
+    const expired = recipients.filter((r) => r.status === 'EXPIRED').length;
+
+    // SENT + DELIVERED + READ count as progress. PENDING, SENDING, FAILED,
+    // UNCERTAIN, AMBIGUOUS and EXPIRED are unresolved or non-delivered, so they
+    // never inflate the completion percentage.
+    const completed = sent + delivered + read;
+
+    const windowStart = new Date(new Date().getTime() - 30 * 60 * 1000);
+    const sentInWindow = recipients.filter(
+      (r) => r.sentAt && r.sentAt >= windowStart
+    ).length;
+    const ratePerMinute = sentInWindow / 30;
+
+    let estimateText, estimateMinutes, estimateAt;
+    const hasPendingOrInFlight = pending > 0 || inFlight > 0 || uncertain > 0 || expired > 0;
+
+    if (!hasPendingOrInFlight) {
+      estimateText = 'Complete';
+      estimateMinutes = 0;
+      estimateAt = new Date();
+    } else if (ratePerMinute > 0) {
+      estimateMinutes = Math.ceil(pending / ratePerMinute);
+      estimateAt = new Date(Date.now() + estimateMinutes * 60 * 1000);
+      estimateText = `Est. ${estimateAt.toLocaleTimeString()} (${estimateMinutes} min remaining)`;
+    } else {
+      estimateText = 'Estimate unavailable — no provider-accepted sends in window';
+      estimateMinutes = null;
+      estimateAt = null;
+    }
+
+    return {
+      executionId: exec.id,
+      campaignName: exec.campaign?.name || 'Unknown',
+      totalRecipients: total,
+      pendingRecipients: pending,
+      currentlyProcessing: inFlight,
+      providerAcceptedSends: sent,
+      deliveredRecipients: delivered,
+      readRecipients: read,
+      failedRecipients: failed,
+      uncertainRecipients: uncertain,
+      ambiguousRecipients: ambiguous,
+      expiredRecipients: expired,
+      progressPercent: total > 0 ? Math.round(completed / total * 100) : 0,
+      completionEstimate: {
+        text: estimateText,
+        minutesRemaining: estimateMinutes,
+        estimatedAt: estimateAt?.toISOString(),
+        isEstimate: true,
+      },
+    };
+  });
+
+  // === Delivery funnel (provider acceptance vs delivery confirmation) ===
+  const allRecipients = activeExecutions.flatMap((exec) => exec.recipients);
+
+  const dedupedRecipients = new Map<
+    string,
+    { executionId: string; recipientId: string; status: string }
+  >();
+
+  allRecipients.forEach((r) => {
+    const key = `${r.executionId}:${r.recipientId}`;
+    const existing = dedupedRecipients.get(key);
+    if (!existing) {
+      dedupedRecipients.set(key, {
+        executionId: r.executionId,
+        recipientId: r.recipientId,
+        status: r.status,
+      });
+    } else {
+      const statusPriority: Record<string, number> = {
+        EXPIRED: 6,
+        FAILED: 5,
+        READ: 4,
+        DELIVERED: 3,
+        SENT: 2,
+        UNCERTAIN: 1,
+        AMBIGUOUS: 1,
+        PENDING: 0,
+        SENDING: 0,
+      };
+      const existingPriority = statusPriority[existing.status] || 0;
+      const newPriority = statusPriority[r.status] || 0;
+      if (newPriority > existingPriority) {
+        dedupedRecipients.set(key, {
+          executionId: r.executionId,
+          recipientId: r.recipientId,
+          status: r.status,
+        });
+      }
+    }
+  });
+
+  const funnel = {
+    providerAccepted: 0,
+    delivered: 0,
+    read: 0,
+    failed: 0,
+    uncertain: 0,
+    ambiguous: 0,
+    expired: 0,
+    pending: 0,
+    inFlight: 0,
+  };
+
+  dedupedRecipients.forEach((r) => {
+    switch (r.status) {
+      case 'SENT':
+        funnel.providerAccepted++;
+        break;
+      case 'DELIVERED':
+        funnel.delivered++;
+        break;
+      case 'READ':
+        funnel.read++;
+        break;
+      case 'FAILED':
+        funnel.failed++;
+        break;
+      case 'UNCERTAIN':
+        funnel.uncertain++;
+        break;
+      case 'AMBIGUOUS':
+        funnel.ambiguous++;
+        break;
+      case 'EXPIRED':
+        funnel.expired++;
+        break;
+      case 'PENDING':
+        funnel.pending++;
+        break;
+      case 'SENDING':
+        funnel.inFlight++;
+        break;
+    }
+  });
+
+  // === Expired scheduled campaigns (same-day IST 23:59:59.999 deadline) ===
+  // Shared semantics with the worker/scheduler; display only, no DB mutation.
+  const allSchedules = await prisma.campaignSchedule.findMany({
+    where: { status: 'SCHEDULED' },
+    select: {
+      id: true,
+      scheduledAt: true,
+      timezone: true,
+      campaign: {
+        select: { id: true, name: true, status: true },
+      },
+    },
+  });
+
+  const expiredSchedules = allSchedules.filter((schedule) =>
+    isScheduleDeadlinePassed(schedule.scheduledAt, now)
+  ).map((schedule) => ({
+    campaignName: schedule.campaign?.name || 'Unknown',
+    campaignId: schedule.campaign?.id || '',
+    scheduledAt: schedule.scheduledAt.toISOString(),
+    timezone: schedule.timezone,
+    scheduleId: schedule.id,
+    expiredStatus: 'expired',
+    operatorActionRequired: true,
+  }));
+
+  // Read-only provider health snapshot for the dashboard. No recovery probe is
+  // initiated and no provider state is mutated. Redacted to a safe summary so
+  // any authenticated role (including EDITOR) can view it; sensitive
+  // probe ownership/epoch are excluded here and available only via the ADMIN
+  // /api/safety/provider-state view.
+  let providerSummary: Record<string, unknown>;
+  try {
+    const ph = await getProviderHealthSnapshot();
+    providerSummary = {
+      provider: ph.provider,
+      providerAuthFailed: ph.providerAuthFailed,
+      blocked: ph.blocked,
+      connection: { status: ph.connection.status },
+    };
+  } catch {
+    providerSummary = {
+      provider: 'unknown',
+      providerAuthFailed: false,
+      blocked: { blocked: false, reason: 'Provider status is currently unavailable.' },
+      connection: { status: 'UNAVAILABLE' },
+    };
+  }
+
+  return res.json({
+    success: true,
+    data: {
+      generatedAt: now.toISOString(),
+      provider: providerSummary,
+      today: {
+        from: startOfToday.toISOString(),
+        to: startOfTomorrow.toISOString(),
+      },
+      totals: { totalRecipients, activeRecipients, scheduledCampaigns },
+      todayCounts: { sentToday, deliveredToday, readToday, failedToday },
+      nextScheduledCampaign: nextSchedule
+        ? {
             scheduleId: nextSchedule.id,
             campaignId: nextSchedule.campaign.id,
             campaignName: nextSchedule.campaign.name,
@@ -89,21 +312,25 @@ export const getDashboardSummary = async (req: Request, res: Response) => {
             scheduledAt: nextSchedule.scheduledAt.toISOString(),
             timezone: nextSchedule.timezone,
           }
-          : null,
-        recentActivity: recentActivity.map((row) => ({
-          executionId: row.executionId,
-          campaignId: row.execution.id,
-          campaignName: row.execution.campaign.name,
-          recipientName: row.name,
-          recipientPhone: row.whatsappNumber,
-          status: row.status,
-          sentAt: row.sentAt ? row.sentAt.toISOString() : null,
-          deliveredAt: row.deliveredAt ? row.deliveredAt.toISOString() : null,
-          readAt: row.readAt ? row.readAt.toISOString() : null,
-          updatedAt: row.updatedAt.toISOString(),
-        })),
-      },
-    });
+        : null,
+      recentActivity: recentActivity.map((row) => ({
+        executionId: row.executionId,
+        campaignId: row.execution.id,
+        campaignName: row.execution.campaign.name,
+        recipientName: row.name,
+        recipientPhone: row.whatsappNumber,
+        status: row.status,
+        sentAt: row.sentAt ? row.sentAt.toISOString() : null,
+        deliveredAt: row.deliveredAt ? row.deliveredAt.toISOString() : null,
+        readAt: row.readAt ? row.readAt.toISOString() : null,
+        updatedAt: row.updatedAt.toISOString(),
+      })),
+      executionProgress,
+      deliveryFunnel: funnel,
+      completionEstimates: executionProgress.map((execution) => execution.completionEstimate),
+      expiredScheduledCampaigns: expiredSchedules,
+    },
+  });
   } catch (error) {
     return res.status(500).json({ success: false, error: { code: 'INTERNAL_ERROR', message: 'Failed to load dashboard summary' } });
   }

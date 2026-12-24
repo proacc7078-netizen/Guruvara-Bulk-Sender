@@ -1,4 +1,5 @@
 import { prisma } from '../config/db';
+import { activityBackup } from './backup/backup.activity';
 
 /**
  * Recipient permanent ("force") deletion.
@@ -70,6 +71,12 @@ export async function deleteRecipientForce(recipientId: string): Promise<Recipie
   const recipient = await prisma.recipient.findUnique({ where: { id: recipientId }, select: { id: true } });
   if (!recipient) {
     throw new RecipientNotFoundError();
+  }
+
+  // Activity-triggered safety backup before destructive recipient force deletion
+  const preBackup = await activityBackup.beforeDestructive('recipient-force-delete');
+  if (!preBackup.ok && preBackup.error !== 'deferred') {
+    throw new Error(preBackup.error || 'Pre-delete backup failed');
   }
 
   const activeHistory = await prisma.campaignExecutionRecipient.count({

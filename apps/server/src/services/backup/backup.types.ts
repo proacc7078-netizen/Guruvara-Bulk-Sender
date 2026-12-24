@@ -51,7 +51,14 @@ export const MIN_BACKUP_SCHEDULER_POLL_INTERVAL_MS = 1_000;
 export const MAX_BACKUP_ERROR_LENGTH = 500;
 export const DEFAULT_APP_VERSION = '1.0.0';
 
-export type BackupKind = 'MANUAL' | 'SCHEDULED' | 'PRE_RESTORE';
+/** Day-of-week scheduling (0 = Sunday, ..., 6 = Saturday). Default: 4 = Thursday. */
+export const DEFAULT_BACKUP_SCHEDULE_DAY_OF_WEEK = 4;
+/** Hour in the configured timezone when the weekly backup should run (0-23). Default: 2 = 02:00. */
+export const DEFAULT_BACKUP_SCHEDULE_HOUR = 2;
+/** IANA timezone for the weekly backup schedule. Default: system local timezone. */
+export const DEFAULT_BACKUP_SCHEDULE_TIMEZONE = '';
+
+export type BackupKind = 'MANUAL' | 'SCHEDULED' | 'ACTIVITY' | 'PRE_RESTORE';
 
 export type BackupOperationKind = 'BACKUP' | 'RESTORE';
 
@@ -188,6 +195,12 @@ export interface BackupScheduleConfig {
   retentionCount: number;
   pollIntervalMs: number;
   directory: string;
+  /** Day of week for weekly backup (0=Sunday, ..., 6=Saturday). Used when intervalHours is 0 or for weekly mode. */
+  scheduleDayOfWeek: number;
+  /** Hour of day in the configured timezone for weekly backup (0-23). */
+  scheduleHour: number;
+  /** IANA timezone for the weekly backup schedule. Empty string = system local timezone. */
+  scheduleTimezone: string;
 }
 
 export type BackupScheduleStatus = 'NEVER' | 'SUCCESS' | 'FAILED';
@@ -195,6 +208,7 @@ export type BackupScheduleStatus = 'NEVER' | 'SUCCESS' | 'FAILED';
 export interface BackupScheduleState {
   lastRunAt: string | null;
   lastAttemptAt: string | null;
+  lastCompletedAt: string | null;
   lastStatus: BackupScheduleStatus;
   lastBackupId: string | null;
   lastError: string | null;
@@ -276,6 +290,35 @@ export function readBackupSchedulerPollIntervalMs(env: NodeJS.ProcessEnv = proce
       24 * 60 * 60 * 1000
     )
   );
+}
+
+/** `BACKUP_SCHEDULE_DAY_OF_WEEK` — day of week for weekly backup (0=Sunday, ..., 6=Saturday). */
+export function readBackupScheduleDayOfWeek(env: NodeJS.ProcessEnv = process.env): number {
+  const value = Number(env.BACKUP_SCHEDULE_DAY_OF_WEEK);
+  if (!Number.isFinite(value) || value < 0 || value > 6) return DEFAULT_BACKUP_SCHEDULE_DAY_OF_WEEK;
+  return Math.floor(value);
+}
+
+/** `BACKUP_SCHEDULE_HOUR` — hour of day in the configured timezone for weekly backup (0-23). */
+export function readBackupScheduleHour(env: NodeJS.ProcessEnv = process.env): number {
+  const value = Number(env.BACKUP_SCHEDULE_HOUR);
+  if (!Number.isFinite(value) || value < 0 || value > 23) return DEFAULT_BACKUP_SCHEDULE_HOUR;
+  return Math.floor(value);
+}
+
+/** `BACKUP_SCHEDULE_TIMEZONE` — IANA timezone for the weekly backup schedule. Empty = system local. */
+export function readBackupScheduleTimezone(env: NodeJS.ProcessEnv = process.env): string {
+  const raw = env.BACKUP_SCHEDULE_TIMEZONE;
+  if (!raw || raw.trim().length === 0) return DEFAULT_BACKUP_SCHEDULE_TIMEZONE;
+  const value = raw.trim();
+  // Validate that the timezone is recognized by Intl
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: value }).format(new Date());
+    return value;
+  } catch {
+    console.warn('[backup] Invalid BACKUP_SCHEDULE_TIMEZONE, falling back to system local timezone');
+    return DEFAULT_BACKUP_SCHEDULE_TIMEZONE;
+  }
 }
 
 /** Truncates and flattens error text so audit metadata stays safe and bounded. */

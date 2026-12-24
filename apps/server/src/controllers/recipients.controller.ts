@@ -8,6 +8,7 @@ import {
   RecipientNotFoundError,
   deleteRecipientForce,
 } from '../services/recipientDelete.service';
+import { activityBackup } from '../services/backup/backup.activity';
 
 const ALLOWED_STATUSES = ['ACTIVE', 'PAUSED', 'UNSUBSCRIBED', 'INVALID', 'BLOCKED'];
 const ALLOWED_CONSENT_STATUSES = ['GRANTED', 'PENDING', 'REVOKED'];
@@ -259,6 +260,7 @@ export const createRecipient = async (req: Request, res: Response) => {
     });
 
     recordAuditSafe('RECIPIENT_CREATE', req, { recipientId: recipient.id, status: recipient.status });
+    activityBackup.schedule('recipient-create');
 
     return res.json({ success: true, data: recipient });
   } catch (error) {
@@ -374,6 +376,7 @@ export const updateRecipient = async (req: Request, res: Response) => {
     });
 
     recordAuditSafe('RECIPIENT_UPDATE', req, { recipientId: recipient.id, status: recipient.status });
+    activityBackup.schedule('recipient-update');
 
     return res.json({ success: true, data: recipient });
   } catch (error) {
@@ -583,6 +586,7 @@ export const assignTagToRecipient = async (req: Request, res: Response) => {
     await prisma.recipientTag.create({ data: { recipientId, tagId } });
 
     recordAuditSafe('RECIPIENT_TAG_ASSIGN', req, { recipientId, tagId });
+    activityBackup.schedule('recipient-tag-assign');
 
     const updated = await prisma.recipient.findUnique({
       where: { id: recipientId },
@@ -619,6 +623,7 @@ export const removeTagFromRecipient = async (req: Request, res: Response) => {
     await prisma.recipientTag.deleteMany({ where: { recipientId, tagId: tagIdValue } });
 
     recordAuditSafe('RECIPIENT_TAG_REMOVE', req, { recipientId, tagId: tagIdValue });
+    activityBackup.schedule('recipient-tag-remove');
 
     const updated = await prisma.recipient.findUnique({
       where: { id: recipientId },
@@ -939,6 +944,9 @@ export const importRecipients = async (req: Request, res: Response) => {
     };
 
     recordAuditSafe('RECIPIENT_IMPORT', req, { summary });
+    if (summary.created > 0) {
+      activityBackup.schedule('recipient-import');
+    }
 
     return res.json({ success: true, data: { summary, results } });
   } catch (error) {

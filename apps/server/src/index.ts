@@ -21,11 +21,18 @@ import settingsRoutes from './routes/settings.routes';
 import backupsRoutes from './routes/backups.routes';
 import usersRoutes from './routes/users.routes';
 import auditRoutes from './routes/audit.routes';
+import safetyRoutes from './routes/safety.routes';
 import { ExecutionQueueWorker } from './services/executionQueueWorker';
 import { CampaignSchedulerService, readSchedulerPollIntervalMs } from './services/campaignScheduler.service';
 import { backupService } from './services/backup/backup.service';
 import { backupScheduler } from './services/backup/backup.scheduler';
-import { initializeSqliteRuntime } from './config/db';
+import {
+  initializeRestoreGuard,
+  isRestoreActive,
+  latchBlockedRestore,
+} from './services/backup/restoreGuard.service';
+import { restoreGuardMiddleware } from './middleware/restoreGuard.middleware';
+import { initializeSqliteRuntime, prisma } from './config/db';
 
 dotenv.config({ path: path.join(__dirname, '../../../.env') });
 
@@ -50,18 +57,16 @@ if (!sessionSecret) {
 const sessionMaxAgeMs = Number(process.env.SESSION_MAX_AGE_MS) || 24 * 60 * 60 * 1000;
 const corsOrigin = process.env.CORS_ORIGIN || 'http://localhost:5173';
 
+// Phase I — Safe Startup Mode. Default FALSE so background workers (execution
+// queue, campaign scheduler) do not start unless explicitly enabled.
+// Backup scheduler is controlled independently by BACKUP_SCHEDULE_ENABLED.
+// This allows the HTTP server to run for admin/inspection/debugging
+// without any campaign processing, delivery, or scheduled backups.
+const backgroundWorkEnabled = (process.env.BACKGROUND_WORK_ENABLED ?? 'false').toLowerCase() === 'true';
+const backupScheduleEnabled = (process.env.BACKUP_SCHEDULE_ENABLED ?? 'false').toLowerCase() === 'true';
+
 app.disable('x-powered-by');
 
-// Production deployment terminates TLS at a reverse proxy, so the browser reaches
-// Express over plain HTTP with X-Forwarded-Proto: https. Without trusting that
-// hop, `req.protocol` stays "http", `req.secure` is false, and express-session
-// silently refuses to emit the session cookie whenever cookie.secure is true
-// (NODE_ENV=production) — every login would succeed and immediately be lost.
-//
-// `1` trusts exactly one proxy hop (the reverse proxy) and is NOT `true`, so a
-// client can never spoof X-Forwarded-For/Proto to bypass IP-based lockout.
-// This only affects protocol/ip resolution: cookie HttpOnly, Secure and SameSite
-// semantics are unchanged.
 app.set('trust proxy', 1);
 
 app.use((_req, res, next) => {
@@ -86,6 +91,14 @@ app.use(cors({
 app.use('/api/webhooks', express.raw({ type: 'application/json', limit: '1mb' }));
 app.use(express.json({ limit: '1mb' }));
 
+// Debug: log authenticated requests (stabilizes server on Windows)
+app.use((req, res, next) => {
+  if (req.path.startsWith('/api/dashboard') || req.path.startsWith('/api/users') || req.path.startsWith('/api/recipients') || req.path.startsWith('/api/tags') || req.path.startsWith('/api/messages') || req.path.startsWith('/api/campaigns') || req.path.startsWith('/api/backups') || req.path.startsWith('/api/settings') || req.path.startsWith('/api/whatsapp') || req.path.startsWith('/api/auth')) {
+    console.log('[REQ]', req.method, req.path);
+  }
+  next();
+});
+
 app.use(
   session({
     name: 'connect.sid',
@@ -101,6 +114,13 @@ app.use(
     },
   })
 );
+
+// Phase 4.4 — restore admission guard for every API route: while a database
+// restore owns the SQLite file, all requests except GET /api/health (and
+// signature-verifying webhook spooling) are refused with retryable 503
+// RESTORE_IN_PROGRESS, and every admitted request is tracked so the restore
+// can drain writers admitted before the guard flipped.
+app.use(restoreGuardMiddleware);
 
 app.get('/api/health', (req, res) => {
   res.json({ success: true, data: { status: 'ok', timestamp: new Date().toISOString() } });
@@ -120,6 +140,7 @@ app.use('/api/webhooks', webhookRoutes);
 app.use('/api/history', historyRoutes);
 app.use('/api/settings', settingsRoutes);
 app.use('/api/backups', backupsRoutes);
+app.use('/api/safety', safetyRoutes);
 // Phase 8.1 — ADMIN-only administration surfaces: user management and audit.
 app.use('/api/users', usersRoutes);
 app.use('/api/audit', auditRoutes);
@@ -136,7 +157,7 @@ app.use((error: unknown, _req: express.Request, res: express.Response, next: exp
   next(error);
 });
 
-export const worker = new ExecutionQueueWorker(Number(process.env.WORKER_POLL_INTERVAL_MS) || 5000);
+export const worker = new ExecutionQueueWorker({ prisma, pollIntervalMs: Number(process.env.WORKER_POLL_INTERVAL_MS) || 5000 });
 
 // Phase 5.6 — persistent campaign scheduler. It only turns due CampaignSchedule
 // rows into CampaignExecution snapshots (via the existing Phase 4.5 logic) and
@@ -164,12 +185,48 @@ backupService.setPauseBackgroundWriters(async () => {
   };
 });
 
-backupScheduler.start();
+// Phase 4.4 — startup restore latch. A leftover pending-restore marker means
+// a previous process died mid-restore (or rollback could not complete): the
+// database cannot be trusted, so the guard latches BLOCKED before any worker
+// or scheduler starts and manual filesystem recovery is required. Fail closed:
+// if the marker cannot even be read, latch BLOCKED as well.
+try {
+  const pendingRestore = backupService.readPendingRestore();
+  if (pendingRestore && initializeRestoreGuard(pendingRestore.restoreId)) {
+    console.error(
+      `Restore guard BLOCKED at startup: pending restore ${pendingRestore.restoreId} (backup ${pendingRestore.backupId}) requires manual recovery before writers resume`,
+    );
+  }
+} catch (error) {
+  latchBlockedRestore();
+  console.error('Restore guard BLOCKED at startup: pending-restore marker could not be read:', describeFailure(error));
+}
+
+if (backupScheduleEnabled && !isRestoreActive()) {
+  backupScheduler.start();
+}
 
 const startBackgroundWork = () => {
   console.log(`Server is running on port ${port}${host ? ` (bound to ${host})` : ''}`);
-  worker.start();
-  scheduler.start();
+  if (isRestoreActive()) {
+    // Phase 4.4 — latched BLOCKED restore: neither the worker nor the
+    // scheduler may resume against a possibly half-restored database.
+    console.error('Background work BLOCKED: restore guard is latched (pending restore requires manual recovery); execution queue worker and campaign scheduler will NOT start');
+  } else if (backgroundWorkEnabled) {
+    console.log('Background work ENABLED: starting execution queue worker and campaign scheduler');
+    worker.start();
+    scheduler.start();
+  } else {
+    console.log('Background work DISABLED (BACKGROUND_WORK_ENABLED=false): execution queue worker and campaign scheduler will NOT start');
+    console.log('  -> No campaign processing or delivery will occur');
+  }
+  if (backupScheduleEnabled) {
+    console.log('Backup scheduler ENABLED (BACKUP_SCHEDULE_ENABLED=true): automatic backups will run');
+  } else {
+    console.log('Backup scheduler DISABLED (BACKUP_SCHEDULE_ENABLED=false): automatic backups will NOT run');
+  }
+  console.log('  -> Set BACKGROUND_WORK_ENABLED=true to enable background work (worker + scheduler)');
+  console.log('  -> Set BACKUP_SCHEDULE_ENABLED=true to enable automatic backups');
   (app as any).worker = worker;
   (app as any).scheduler = scheduler;
   (app as any).backupScheduler = backupScheduler;

@@ -1,4 +1,5 @@
 import { prisma } from '../config/db';
+import { activityBackup } from './backup/backup.activity';
 
 /**
  * Campaign permanent ("force") deletion.
@@ -88,6 +89,12 @@ export async function deleteCampaignForce(campaignId: string): Promise<CampaignF
   const campaign = await prisma.campaign.findUnique({ where: { id: campaignId }, select: { id: true } });
   if (!campaign) {
     throw new CampaignNotFoundError();
+  }
+
+  // Activity-triggered safety backup before destructive campaign force deletion
+  const preBackup = await activityBackup.beforeDestructive('campaign-force-delete');
+  if (!preBackup.ok && preBackup.error !== 'deferred') {
+    throw new Error(preBackup.error || 'Pre-delete backup failed');
   }
 
   const executions = await prisma.campaignExecution.findMany({

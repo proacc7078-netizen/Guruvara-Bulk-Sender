@@ -141,14 +141,15 @@ model Campaign {
 }
 
 // Campaign schedule (WHEN, not WHAT). Phase 4.4 stores and manages the plan
-// only — no execution, dispatch or delivery state lives here.
+// only â€” no execution, dispatch or delivery state lives here.
 //
 // Phase 5.6 adds the scheduler's consumption/failure bookkeeping. These columns
 // are nullable and additive: the Phase 4.4 plan fields (scheduledAt, timezone)
 // and the SCHEDULED / CANCELLED vocabulary are unchanged. "Consumed" is
-// recorded as consumedAt (the unique CampaignExecution.scheduleId row remains
-// the hard idempotency guarantee); lastAttemptAt/lastError preserve a failed
-// attempt so a future retry/recovery can see why nothing was created.
+// recorded as consumedAt. consumedAt plus the scheduler's per-run lookup provide
+// per-cycle idempotency; multiple CampaignExecution rows per scheduleId are
+// intentional and uniqueness is not enforced. lastAttemptAt/lastError preserve a
+// failed attempt so a future retry/recovery can see why nothing was created.
 model CampaignSchedule {
   id            String    @id @default(cuid())
   campaignId    String    @unique
@@ -164,7 +165,7 @@ model CampaignSchedule {
   campaign  Campaign           @relation(fields: [campaignId], references: [id], onDelete: Cascade)
   // A campaign may be re-run: one CampaignSchedule row can be consumed by
   // several CampaignExecution rows (one per run). The scheduler still never
-  // creates a second execution for the same schedule in the same cycle — the
+  // creates a second execution for the same schedule in the same cycle â€” the
   // consumedAt marker plus the per-run lookup provide that idempotency.
   executions CampaignExecution[]
 
@@ -173,7 +174,7 @@ model CampaignSchedule {
 }
 
 // CampaignExecution = WHAT should be executed at a scheduled point.
-// Durable in SQLite. No sending/dispatching happens here — that is
+// Durable in SQLite. No sending/dispatching happens here â€” that is
 // Phase 5 (WhatsApp adapter / worker). States: PENDING, RUNNING,
 // COMPLETED, FAILED, CANCELLED.
 model CampaignExecution {
@@ -189,9 +190,18 @@ model CampaignExecution {
   completedAt  DateTime?
   failedAt     DateTime?
   errorMessage String?
+
+  allowRepeat  Boolean   @default(false)
   attemptCount Int       @default(0)
   createdAt    DateTime  @default(now())
   updatedAt    DateTime  @updatedAt
+  // Persistent execution hold: when set, the worker's selection query and the
+  // delivery gate both block sending for this execution. Only an authorized
+  // admin action can clear it. Set on shared-payload errors, unknown 4xx, and
+  // transport-uncertain 5xx outcomes.
+  holdReason   String?   // 'SHARED_PAYLOAD_ERROR' | 'UNKNOWN_ERROR' | 'TRANSPORT_AMBIGUOUS' | null
+  holdAt       DateTime? // when the hold was applied
+  holdActorId  String?   // actor who applied the hold
 
   campaign Campaign          @relation(fields: [campaignId], references: [id], onDelete: Restrict)
   schedule CampaignSchedule? @relation(fields: [scheduleId], references: [id], onDelete: SetNull)
@@ -225,9 +235,9 @@ model CampaignExecutionRecipient {
   errorMessage        String?
   attemptCount        Int       @default(0)
   nextAttemptAt       DateTime?
-  // Phase 5.9 — local send timestamp (recorded by the delivery worker on SENT)
+  // Phase 5.9 â€” local send timestamp (recorded by the delivery worker on SENT)
   sentAt              DateTime?
-  // Phase 5.8 — webhook delivery tracking
+  // Phase 5.8 â€” webhook delivery tracking
   deliveredAt         DateTime?
   readAt              DateTime?
   webhookErrorCode    String?
@@ -246,7 +256,7 @@ model CampaignExecutionRecipient {
 }
 
 // Campaign audience membership (snapshot of the recipients selected for a campaign).
-// Membership only — no recipient personal data and no delivery/queue fields.
+// Membership only â€” no recipient personal data and no delivery/queue fields.
 model CampaignRecipient {
   campaignId  String
   recipientId String
@@ -257,4 +267,85 @@ model CampaignRecipient {
 
   @@id([campaignId, recipientId])
   @@index([recipientId])
+}
+
+
+// Step 2 â€” database-backed global outbound messaging STOP (singleton row).
+// state: INACTIVE -> STOPPING -> STOPPED. STOPPED is reached only when no
+// provider request is in flight.
+model ProviderState {
+  id            String   @id @default("singleton")
+  provider      String   @default("openwa")
+
+  // Cooldown state (provider-wide, pauses all sends)
+  cooldownReason        String?   // '429' | '409'
+  cooldownExpiresAt     DateTime? // when cooldown expires
+  cooldownRetryAfterSeconds Int?   // Retry-After from 429 header (seconds)
+
+  // Circuit-breaker state
+  breakerState              String   @default("closed") // 'closed' | 'open' | 'halfOpen'
+  breakerConsecutiveFailures Int     @default(0)
+  breakerOpenedAt           DateTime? // when breaker opened
+  breakerRecoveryProbeAt    DateTime? // OPEN: earliest probe time; HALF_OPEN: probe lease expiry
+
+  // Probe ownership (Phase 4.6B)
+  breakerProbeOwner         String?  // workerId-timestamp of current probe owner
+  breakerProbeEpoch         Int      @default(0) // monotonically increasing probe generation
+
+  // Persistent provider auth/permission block (401/403). Set when the provider
+  // definitively rejects authentication or permission. Blocks all future sends
+  // until explicitly cleared by an authorized admin action.
+  providerAuthFailed        Boolean   @default(false)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+// Step 2 â€” database-backed global outbound messaging STOP (singleton row).
+// state: INACTIVE -> STOPPING -> STOPPED. STOPPED is reached only when no
+// provider request is in flight.
+model GlobalStop {
+  id          String    @id @default("singleton")
+  active      Boolean   @default(false)
+  state       String    @default("INACTIVE")
+  reason      String?
+  actorUserId String?
+  startedAt   DateTime?
+  endedAt     DateTime?
+  updatedAt   DateTime  @updatedAt
+}
+
+// Step 2 â€” one row per real provider request, used to (a) report STOPPING
+// while requests remain in flight and (b) mark crashed requests AMBIGUOUS.
+model InFlightRequest {
+  id          String    @id @default(cuid())
+  executionId String
+  recipientId String
+  workerId    String
+  state       String    @default("IN_FLIGHT")
+  startedAt   DateTime  @default(now())
+  settledAt   DateTime?
+
+  @@index([state])
+  @@index([startedAt])
+}
+
+// Step 2 â€” recipient suppression / opt-out list. Presence blocks sending.
+model RecipientSuppression {
+  recipientId String   @id
+  reason      String
+  source      String?
+  createdAt   DateTime @default(now())
+}
+
+// Step 2 - DB-level duplicate-send guard. A unique (campaignId, recipientId)
+// claim is inserted before a provider request; a second concurrent execution
+// for the same recipient/campaign fails the unique constraint and is refused.
+model RecipientSendClaim {
+  campaignId  String
+  recipientId String
+  executionId String
+  createdAt   DateTime @default(now())
+
+  @@id([campaignId, recipientId])
 }

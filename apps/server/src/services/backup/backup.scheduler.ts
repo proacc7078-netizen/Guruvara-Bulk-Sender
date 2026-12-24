@@ -11,7 +11,10 @@ import {
   isBackupError,
   readBackupIntervalHours,
   readBackupRetentionCount,
+  readBackupScheduleDayOfWeek,
   readBackupScheduleEnabled,
+  readBackupScheduleHour,
+  readBackupScheduleTimezone,
   readBackupSchedulerPollIntervalMs,
 } from './backup.types';
 
@@ -39,6 +42,9 @@ export function readBackupScheduleConfig(env: NodeJS.ProcessEnv = process.env): 
     retentionCount: readBackupRetentionCount(env),
     pollIntervalMs: readBackupSchedulerPollIntervalMs(env),
     directory: resolveBackupDirectory(env),
+    scheduleDayOfWeek: readBackupScheduleDayOfWeek(env),
+    scheduleHour: readBackupScheduleHour(env),
+    scheduleTimezone: readBackupScheduleTimezone(env),
   };
 }
 
@@ -46,6 +52,7 @@ export function createEmptyBackupScheduleState(): BackupScheduleState {
   return {
     lastRunAt: null,
     lastAttemptAt: null,
+    lastCompletedAt: null,
     lastStatus: 'NEVER',
     lastBackupId: null,
     lastError: null,
@@ -61,6 +68,7 @@ export function readBackupScheduleState(stateFilePath: string): BackupScheduleSt
     return {
       lastRunAt: typeof parsed.lastRunAt === 'string' ? parsed.lastRunAt : null,
       lastAttemptAt: typeof parsed.lastAttemptAt === 'string' ? parsed.lastAttemptAt : null,
+      lastCompletedAt: typeof parsed.lastCompletedAt === 'string' ? parsed.lastCompletedAt : null,
       lastStatus:
         parsed.lastStatus === 'SUCCESS' || parsed.lastStatus === 'FAILED' ? parsed.lastStatus : 'NEVER',
       lastBackupId: typeof parsed.lastBackupId === 'string' ? parsed.lastBackupId : null,
@@ -151,12 +159,96 @@ export class BackupSchedulerService {
     }
   }
 
+  private getNextScheduledTime(from: Date): Date {
+    const { scheduleDayOfWeek, scheduleHour, scheduleTimezone } = this.config;
+    const targetDay = scheduleDayOfWeek; // 0=Sunday, ..., 6=Saturday
+    const targetHour = scheduleHour;
+    const tz = scheduleTimezone || undefined;
+
+    // Get the current day/hour in the target timezone
+    // Use formatToParts with 'short' weekday and map to 0-6
+    const dayNamesShort = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+    const formatter = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz,
+      hour12: false,
+      weekday: 'short',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+    const parts = formatter.formatToParts(from);
+    const getPart = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? '0');
+    const weekdayStr = parts.find((p) => p.type === 'weekday')?.value ?? 'Sun';
+    const currentDay = dayNamesShort.indexOf(weekdayStr); // 0=Sunday, ..., 6=Saturday
+    const currentHour = getPart('hour');
+    const currentMinute = getPart('minute');
+    const currentSecond = getPart('second');
+
+    // Calculate days until next target day
+    let daysUntil = (targetDay - currentDay + 7) % 7;
+    // If today is the target day but we've already passed the target hour, schedule for next week
+    if (daysUntil === 0 && (currentHour > targetHour || (currentHour === targetHour && (currentMinute > 0 || currentSecond > 0)))) {
+      daysUntil = 7;
+    }
+
+    // Create the target date in the target timezone
+    const targetDate = new Date(from);
+    targetDate.setDate(targetDate.getDate() + daysUntil);
+
+    // Set the time to the target hour in the target timezone
+    // We need to construct the date at the target hour in the target timezone
+    const targetParts = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz,
+      hour12: false,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(targetDate);
+    const getTargetPart = (type: string) => Number(targetParts.find((p) => p.type === type)?.value ?? '0');
+    const year = getTargetPart('year');
+    const month = getTargetPart('month') - 1; // 0-indexed
+    const day = getTargetPart('day');
+
+    // Create a date at the target hour in the target timezone, then convert to UTC
+    const asLocal = new Date(Date.UTC(year, month, day, targetHour, 0, 0));
+    // The above is interpreted as UTC, but we want it to represent the target hour in the target timezone
+    // We need to adjust by the timezone offset at that instant
+    const offsetMs = this.getTimezoneOffsetMs(asLocal, tz);
+    return new Date(asLocal.getTime() - offsetMs);
+  }
+
+  private getTimezoneOffsetMs(date: Date, timezone?: string): number {
+    if (!timezone) return 0;
+    const formatter = new Intl.DateTimeFormat('en-US', {
+      timeZone: timezone,
+      hour12: false,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+    const parts = formatter.formatToParts(date);
+    const getPart = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? '0');
+    const year = getPart('year');
+    const month = getPart('month') - 1;
+    const day = getPart('day');
+    const hour = getPart('hour');
+    const minute = getPart('minute');
+    const second = getPart('second');
+    const asLocal = Date.UTC(year, month, day, hour, minute, second);
+    return asLocal - date.getTime();
+  }
+
   private isDue(now: Date): boolean {
     const lastAttempt = this.state.lastAttemptAt ?? this.state.lastRunAt;
     if (!lastAttempt) return true;
     const last = Date.parse(lastAttempt);
     if (Number.isNaN(last)) return true;
-    return now.getTime() - last >= this.config.intervalHours * 60 * 60 * 1000;
+
+    const nextScheduled = this.getNextScheduledTime(new Date(last));
+    return now.getTime() >= nextScheduled.getTime();
   }
 
   /**
@@ -170,6 +262,11 @@ export class BackupSchedulerService {
     const now = new Date();
     if (options.force !== true && !this.isDue(now)) return { ran: false, reason: 'not-due' };
 
+    // Calculate the scheduled time this backup is for (the Thursday we're running for)
+    const lastAttempt = this.state.lastAttemptAt ?? this.state.lastRunAt;
+    const last = lastAttempt ? Date.parse(lastAttempt) : NaN;
+    const scheduledFor = Number.isNaN(last) ? now : this.getNextScheduledTime(new Date(last));
+
     this.processing = true;
     try {
       const summary = await this.service.createBackup({
@@ -181,8 +278,9 @@ export class BackupSchedulerService {
       const retention = await this.service.runRetention({ audit: { trigger: 'SCHEDULED' } });
 
       this.state = {
-        lastRunAt: now.toISOString(),
+        lastRunAt: scheduledFor.toISOString(),
         lastAttemptAt: now.toISOString(),
+        lastCompletedAt: now.toISOString(),
         lastStatus: 'SUCCESS',
         lastBackupId: summary.backupId,
         lastError: null,

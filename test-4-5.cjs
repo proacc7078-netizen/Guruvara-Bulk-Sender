@@ -90,7 +90,7 @@ function staticContractTests() {
   check('2. CampaignExecutionRecipient model exists', /model CampaignExecutionRecipient \{/.test(schema));
   check('3. Campaign has executions relation', /executions\s+CampaignExecution\[\]/.test(schema));
   check('4. CampaignSchedule has execution relation', /execution\s+CampaignExecution\?/.test(schema));
-  check('5. scheduleId is unique', /scheduleId\s+String\s+\?@unique/.test(schema) || /scheduleId\s+String\s+@unique/.test(schema));
+  check('5. scheduleId is nullable, non-unique, and indexed', /scheduleId\s+String\?/.test(schema) && !/scheduleId\s+String\?\s*@unique/.test(schema) && /@@index\(\[scheduleId\]\)/.test(schema));
   check('6. Execution recipient composite unique', /@@id\(\[executionId,\s*recipientId\]\)/.test(schema));
   check('7. PENDING status default', /status\s+String\s+@default\("PENDING"\)/.test(schema));
   check('8. attemptCount field exists', /attemptCount\s+Int/.test(schema));

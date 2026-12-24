@@ -11,6 +11,11 @@ import {
   verifyOpenWAWebhookSignature,
   loadOpenWAWebhookConfig,
 } from '../services/whatsapp';
+import {
+  getActiveRestoreId,
+  isRestoreActive,
+  spoolWebhookEventDuringRestore,
+} from '../services/backup/restoreGuard.service';
 
 /**
  * GET /api/webhooks/whatsapp
@@ -77,20 +82,32 @@ export const verifyWebhook: RequestHandler = async (req, res) => {
  * Returns true if valid, false otherwise.
  */
 function verifySignature(rawBody: Buffer, signature: string | undefined, appSecret: string): boolean {
-  if (!signature || !signature.startsWith('sha256=')) {
+  try {
+    if (!signature || !signature.startsWith('sha256=')) {
+      return false;
+    }
+
+    const expectedSignature = signature.slice(7); // Remove 'sha256=' prefix
+    // A SHA-256 HMAC hex digest is exactly 64 hex characters. Reject any
+    // malformed length/format BEFORE decoding/comparing: passing buffers
+    // of unequal length to timingSafeEqual throws, and a forged malformed
+    // signature must fail closed (403), never escape as an exception.
+    if (!/^[0-9a-fA-F]{64}$/.test(expectedSignature)) {
+      return false;
+    }
+    const expected = Buffer.from(expectedSignature, 'hex');
+
+    const hmac = crypto.createHmac('sha256', appSecret);
+    hmac.update(rawBody);
+    const calculated = hmac.digest();
+
+    if (expected.length !== calculated.length) {
+      return false;
+    }
+    return crypto.timingSafeEqual(expected, calculated);
+  } catch {
     return false;
   }
-
-  const expectedSignature = signature.slice(7); // Remove 'sha256=' prefix
-  const hmac = crypto.createHmac('sha256', appSecret);
-  hmac.update(rawBody);
-  const calculatedSignature = hmac.digest('hex');
-
-  // Use timing-safe comparison
-  return crypto.timingSafeEqual(
-    Buffer.from(expectedSignature, 'hex'),
-    Buffer.from(calculatedSignature, 'hex')
-  );
 }
 
 /**
@@ -148,6 +165,28 @@ export const receiveWebhook: RequestHandler = async (req, res) => {
   }
   const events = normalizeWebhookEvents(parsedBody);
 
+  // Phase 4.4: while a restore owns the database, no event is settled into
+  // the about-to-be-replaced file. Signature-verified events are spooled
+  // durably (fsynced) and answered 503 so Meta retries and the spool replay
+  // can apply them after the guard releases — even if spooling itself fails
+  // for one event, the 503 keeps Meta's retry as the backstop.
+  if (isRestoreActive()) {
+    for (const event of events) {
+      try {
+        spoolWebhookEventDuringRestore('meta', event);
+      } catch (error) {
+        console.error('Failed to spool Meta webhook event during restore:', error instanceof Error ? error.message : error);
+      }
+    }
+    res.status(503).json({
+      success: false,
+      errorCode: 'RESTORE_IN_PROGRESS',
+      errorMessage: 'Database restore in progress; verified webhook event spooled for replay.',
+      restoreId: getActiveRestoreId(),
+    });
+    return;
+  }
+
   if (events.length === 0) {
     // No valid status events - still return 200 to acknowledge receipt
     res.json({ success: true, processed: 0 });
@@ -159,6 +198,18 @@ export const receiveWebhook: RequestHandler = async (req, res) => {
 
   const successCount = results.filter((r) => r.success).length;
   const failureCount = results.filter((r) => !r.success).length;
+
+  // Processing/storage failures return 503 so the provider retries the
+  // delivery instead of the evidence being acknowledged and lost.
+  if (failureCount > 0) {
+    res.status(503).json({
+      success: false,
+      processed: events.length,
+      succeeded: successCount,
+      failed: failureCount,
+    });
+    return;
+  }
 
   res.json({
     success: true,
@@ -241,6 +292,28 @@ export const receiveOpenWAWebhook: RequestHandler = async (req, res) => {
 
   const events = normalizeOpenWAWebhookEvents(parsedBody);
 
+  // Phase 4.4: OpenWA's own retry window (~15-75s total, in-memory queue lost
+  // on restart when durability is off) is far shorter than a restore drain +
+  // swap, so a bare 503 would lose the event. Spool the signature-verified
+  // event durably first, then still answer 503: replay after the guard
+  // releases applies it idempotently against the restored database.
+  if (isRestoreActive()) {
+    for (const event of events) {
+      try {
+        spoolWebhookEventDuringRestore('openwa', event);
+      } catch (error) {
+        console.error('Failed to spool OpenWA webhook event during restore:', error instanceof Error ? error.message : error);
+      }
+    }
+    res.status(503).json({
+      success: false,
+      errorCode: 'RESTORE_IN_PROGRESS',
+      errorMessage: 'Database restore in progress; verified webhook event spooled for replay.',
+      restoreId: getActiveRestoreId(),
+    });
+    return;
+  }
+
   if (events.length === 0) {
     // No recognizable OpenWA delivery event — acknowledge safely.
     res.json({ success: true, processed: 0 });
@@ -251,6 +324,18 @@ export const receiveOpenWAWebhook: RequestHandler = async (req, res) => {
 
   const successCount = results.filter((r) => r.success).length;
   const failureCount = results.filter((r) => !r.success).length;
+
+  // Processing/storage failures return 503 so the provider retries the
+  // delivery instead of the evidence being acknowledged and lost.
+  if (failureCount > 0) {
+    res.status(503).json({
+      success: false,
+      processed: events.length,
+      succeeded: successCount,
+      failed: failureCount,
+    });
+    return;
+  }
 
   res.json({
     success: true,

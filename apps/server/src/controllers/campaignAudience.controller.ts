@@ -3,6 +3,7 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '../config/db';
 import { campaignStatusResetOperation } from '../utils/campaignReadiness.util';
 import { recordAuditSafe } from '../services/audit.service';
+import { activityBackup } from '../services/backup/backup.activity';
 
 /**
  * Phase 4.2 — Campaign audience (membership) endpoints.
@@ -185,6 +186,7 @@ export const updateCampaignAudience = async (req: Request, res: Response) => {
       recipientCount: uniqueIds.length,
       audienceChanged,
     });
+    activityBackup.schedule('campaign-audience-update');
 
     const audience = await loadAudience(campaignId);
     return res.json({ success: true, data: audience });

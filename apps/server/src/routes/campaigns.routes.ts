@@ -8,15 +8,26 @@ import {
   updateCampaignSchedule,
   cancelCampaignSchedule,
 } from '../controllers/campaignSchedule.controller';
-import { getExecution, createExecution, rerunExecution, cancelExecutionRoute, sendExecutionRecipient } from '../controllers/campaignExecution.controller';
-import { requireAuth } from '../middleware/auth.middleware';
+import {
+  getExecution,
+  createExecution,
+  rerunExecution,
+  pauseExecution,
+  resumeExecution,
+  rerunFailedExecution,
+  cancelExecutionRoute,
+  sendExecutionRecipient,
+} from '../controllers/campaignExecution.controller';
+import { stopExecution, allowRepeatExecution } from '../controllers/campaignSafety.controller';
+import { requireAuth, requireRole } from '../middleware/auth.middleware';
+import { ROLE } from '../utils/roles.util';
 
 const router = Router();
 
 router.use(requireAuth);
 
 router.get('/', getCampaigns);
-router.post('/', createCampaign);
+router.post('/', requireRole(ROLE.ADMIN, ROLE.PRO), createCampaign);
 // Bulk actions. Registered before '/:id' so the literal path always wins.
 router.post('/bulk-archive', bulkArchiveCampaigns);
 router.post('/bulk-delete', bulkDeleteCampaigns);
@@ -33,11 +44,17 @@ router.patch('/:id/schedule', updateCampaignSchedule);
 router.post('/:id/schedule/cancel', cancelCampaignSchedule);
 // Phase 4.5: execution foundation (internal, no sending/dispatching)
 router.get('/:id/execution', getExecution);
-router.post('/:id/execution', createExecution);
+router.post('/:id/execution', requireRole(ROLE.ADMIN, ROLE.PRO), createExecution);
 // Reusable campaigns: create another execution without touching previous ones.
-router.post('/:id/execution/rerun', rerunExecution);
-router.post('/:id/execution/cancel', cancelExecutionRoute);
-router.post('/:id/execution/:executionRecipientId/send', sendExecutionRecipient);
+router.post('/:id/execution/rerun', requireRole(ROLE.ADMIN, ROLE.PRO), rerunExecution);
+// Execution operational controls
+router.post('/:id/execution/pause', requireRole(ROLE.ADMIN, ROLE.PRO), pauseExecution);
+router.post('/:id/execution/resume', requireRole(ROLE.ADMIN), resumeExecution);
+router.post('/:id/execution/:executionId/stop', requireRole(ROLE.ADMIN), stopExecution);
+router.post('/:id/execution/rerun-failed', requireRole(ROLE.ADMIN, ROLE.PRO), rerunFailedExecution);
+router.post('/:id/execution/cancel', requireRole(ROLE.ADMIN), cancelExecutionRoute);
+router.post('/:id/execution/:executionId/allow-repeat', requireRole(ROLE.ADMIN), allowRepeatExecution);
+router.post('/:id/execution/:executionRecipientId/send', requireRole(ROLE.ADMIN, ROLE.PRO), sendExecutionRecipient);
 router.get('/:id', getCampaignById);
 router.patch('/:id', updateCampaign);
 router.delete('/:id', deleteCampaign);

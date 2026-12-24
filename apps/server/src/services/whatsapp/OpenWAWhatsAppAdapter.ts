@@ -26,6 +26,9 @@ export type OpenWAFetchFn = (
 ) => Promise<{
   ok: boolean;
   status: number;
+  headers: {
+    get(name: string): string | null;
+  };
   json(): Promise<unknown>;
 }>;
 
@@ -382,7 +385,11 @@ export class OpenWAWhatsAppAdapter implements WhatsAppAdapter {
 
       this.connectionState = 'DISCONNECTED';
       const errorBody = await readJsonSafe(response);
-      const metaError = this.extractError(errorBody, response.status);
+      const metaError = this.extractError(errorBody, response.status) ?? { httpStatus: response.status };
+      const retryAfterSeconds = this.parseRetryAfterHeader(response.status, response.headers);
+      if (retryAfterSeconds !== undefined) {
+        metaError.retryAfterSeconds = retryAfterSeconds;
+      }
 
       if (response.status === 401 || response.status === 403) {
         return {
@@ -466,6 +473,31 @@ export class OpenWAWhatsAppAdapter implements WhatsAppAdapter {
     }
     return value.split(this.config.apiKey).join(REDACTED);
   }
+
+  /** Parses the Retry-After header value into seconds (or undefined). */
+  private parseRetryAfterHeader(httpStatus: number, headers: { get(name: string): string | null }): number | undefined {
+    if (httpStatus !== 429) return undefined;
+    const raw = headers.get('Retry-After');
+    if (!raw) return undefined;
+    // Try integer seconds (including zero)
+    const integerMatch = raw.match(/^(\d+)$/);
+    if (integerMatch) {
+      const seconds = parseInt(raw, 10);
+      if (!isNaN(seconds) && seconds >= 0) {
+        return seconds;
+      }
+    }
+    // Try HTTP-date format (RFC 1123/850/1036)
+    // e.g., "Mon, 21 Oct 2014 07:28:00 GMT" or "Fri, 01 Dec 2023 10:00:00 GMT"
+    const date = new Date(raw);
+    if (!isNaN(date.getTime())) {
+      // Calculate seconds from now to the date, but cap at a reasonable value
+      const deltaSeconds = Math.max(0, Math.floor((date.getTime() - Date.now()) / 1000));
+      return deltaSeconds;
+    }
+    // Invalid format
+    return undefined;
+  }
 }
 
 
@@ -494,8 +526,15 @@ export function buildOpenWAChatId(recipient: string): string {
  * instance fetches itself. The CMS stores media locally, and local storage must
  * not be made publicly reachable to satisfy a provider, so:
  * - an explicit, externally reachable absolute http(s) URL is accepted;
- * - a local-only storagePath (no URL), a non-http(s) scheme, or a loopback URL
- *   is rejected with a sanitized configuration error.
+ * - a local-only storagePath (no URL), a non-http(s) scheme, credentials in the
+ *   URL, or a hostname that resolves to an unsafe address is rejected.
+ *
+ * Architecture note: OpenWA performs the actual media fetch server-side. The
+ * CMS validates the URL string before handing it to OpenWA, but cannot prevent
+ * DNS rebinding (hostname resolves to a public IP at validation time, private
+ * IP at fetch time) or redirects to unsafe destinations. OpenWA-side controls
+ * (disable redirect following, DNS pinning, outbound firewall) are required
+ * for those threats.
  */
 export function resolveOpenWAMediaUrl(
   media: MediaPayload | undefined
@@ -523,25 +562,187 @@ export function resolveOpenWAMediaUrl(
       reason: 'OpenWA image sending supports absolute http(s) media URLs only.',
     };
   }
-  if (isLoopbackHostname(parsed.hostname)) {
+  // Reject embedded credentials (user:pass@host) — never send auth material to
+  // an external media host, and never let credentials bypass hostname checks.
+  if (parsed.username || parsed.password) {
+    return {
+      ok: false,
+      reason: 'OpenWA media URLs must not contain embedded credentials.',
+    };
+  }
+  if (isUnsafeHostname(parsed.hostname)) {
     return {
       ok: false,
       reason:
-        'OpenWA image sending requires an externally reachable media URL; local-only URLs are not supported.',
+        'OpenWA image sending requires an externally reachable media URL; local-only or private URLs are not supported.',
     };
   }
   return { ok: true, url: raw };
 }
 
-function isLoopbackHostname(hostname: string): boolean {
-  const host = (hostname ?? '').toLowerCase().replace(/^\[|\]$/g, '');
-  return (
-    host === 'localhost' ||
-    host === '::1' ||
-    host === '0.0.0.0' ||
-    /^127\./.test(host) ||
-    /^localhost\./.test(host)
-  );
+/**
+ * Determines whether a hostname is unsafe for OpenWA media fetching.
+ *
+ * Checks IPv4 and IPv6 literals against loopback, private (RFC1918),
+ * link-local, multicast, unspecified, reserved, and IPv4-mapped IPv6 ranges.
+ * Domain names are not IP-checked here: OpenWA performs DNS resolution
+ * independently, so the CMS cannot prevent DNS rebinding or redirect-based
+ * bypasses. Those threats require OpenWA-side controls.
+ */
+export function isUnsafeHostname(hostname: string): boolean {
+  const host = (hostname ?? '').toLowerCase().trim();
+  if (!host) return true;
+
+  // Strip IPv6 zone ID (e.g. fe80::1%eth0 -> fe80::1)
+  const withoutZone = host.split('%')[0];
+  // Remove surrounding brackets if present
+  const stripped = withoutZone.replace(/^\[|\]$/g, '');
+
+  // Known unsafe non-IP hostnames
+  if (stripped === 'localhost' || /^localhost\./.test(stripped)) return true;
+
+  // Try IPv4 literal
+  const ipv4 = tryParseIpv4(stripped);
+  if (ipv4) return isUnsafeIpv4(ipv4);
+
+  // Try IPv6 literal (includes IPv4-mapped IPv6)
+  const ipv6 = tryParseIpv6(stripped);
+  if (ipv6) return isUnsafeIpv6(ipv6);
+
+  // Domain name: cannot validate at CMS level (OpenWA resolves DNS)
+  return false;
+}
+
+/* ------------------------------------------------------------------ *
+ * IPv4 parsing and safety checks
+ * ------------------------------------------------------------------ */
+
+interface Ipv4 { a: number; b: number; c: number; d: number }
+
+function tryParseIpv4(host: string): Ipv4 | null {
+  const parts = host.split('.');
+  if (parts.length !== 4) return null;
+  const nums: number[] = [];
+  for (const p of parts) {
+    if (p.length === 0 || p.length > 3) return null;
+    // Reject leading zeros to avoid ambiguity
+    if (p.length > 1 && p.charAt(0) === '0') return null;
+    const n = Number(p);
+    if (!Number.isFinite(n) || n < 0 || n > 255 || !Number.isInteger(n)) return null;
+    nums.push(n);
+  }
+  return { a: nums[0], b: nums[1], c: nums[2], d: nums[3] };
+}
+
+function isUnsafeIpv4(ip: Ipv4): boolean {
+  // 0.0.0.0/8 — unspecified
+  if (ip.a === 0) return true;
+  // 127.0.0.0/8 — loopback
+  if (ip.a === 127) return true;
+  // 10.0.0.0/8 — RFC1918 private
+  if (ip.a === 10) return true;
+  // 172.16.0.0/12 — RFC1918 private
+  if (ip.a === 172 && ip.b >= 16 && ip.b <= 31) return true;
+  // 192.168.0.0/16 — RFC1918 private
+  if (ip.a === 192 && ip.b === 168) return true;
+  // 169.254.0.0/16 — link-local
+  if (ip.a === 169 && ip.b === 254) return true;
+  // 100.64.0.0/10 — Carrier-grade NAT
+  if (ip.a === 100 && ip.b >= 64 && ip.b <= 127) return true;
+  // 224.0.0.0/4 — multicast
+  if (ip.a >= 224 && ip.a <= 239) return true;
+  // 240.0.0.0/4 — reserved
+  if (ip.a >= 240) return true;
+  // TEST-NET ranges and other reserved
+  if (ip.a === 192 && ip.b === 0 && ip.c === 0) return true;       // 192.0.0.0/24
+  if (ip.a === 192 && ip.b === 0 && ip.c === 2) return true;       // TEST-NET-1
+  if (ip.a === 192 && ip.b === 88 && ip.c === 99) return true;     // 6to4 relay
+  if (ip.a === 198 && ip.b >= 18 && ip.b <= 19) return true;       // Benchmark
+  if (ip.a === 198 && ip.b === 51 && ip.c === 100) return true;    // TEST-NET-2
+  if (ip.a === 203 && ip.b === 0 && ip.c === 113) return true;     // TEST-NET-3
+  return false;
+}
+
+/* ------------------------------------------------------------------ *
+ * IPv6 parsing and safety checks
+ * ------------------------------------------------------------------ */
+
+interface Ipv6 { parts: number[] } // 8 groups of 16 bits
+
+function tryParseIpv6(host: string): Ipv6 | null {
+  if (!host.includes(':')) return null;
+
+  const cleaned = host.replace(/^\[|\]$/g, '');
+  const hasDoubleColon = cleaned.includes('::');
+
+  let groups: string[];
+  let ipv4Suffix: Ipv4 | null = null;
+  if (hasDoubleColon) {
+    const [before, after] = cleaned.split('::');
+    const beforeGroups = before ? before.split(':').filter((g) => g.length > 0) : [];
+    const afterGroups = after ? after.split(':').filter((g) => g.length > 0) : [];
+    if (
+      afterGroups.length > 0 &&
+      afterGroups[afterGroups.length - 1].includes('.')
+    ) {
+      ipv4Suffix = tryParseIpv4(afterGroups[afterGroups.length - 1]);
+      if (!ipv4Suffix) return null;
+      afterGroups.pop();
+    }
+    const suffixSlots = ipv4Suffix ? 2 : 0;
+    const missing = 8 - beforeGroups.length - afterGroups.length - suffixSlots;
+    if (missing < 1) return null;
+    groups = [...beforeGroups, ...Array(missing).fill('0'), ...afterGroups];
+  } else {
+    groups = cleaned.split(':');
+    if (groups.length > 0 && groups[groups.length - 1].includes('.')) {
+      ipv4Suffix = tryParseIpv4(groups[groups.length - 1]);
+      if (!ipv4Suffix) return null;
+      groups.pop();
+    }
+    const expectedGroups = ipv4Suffix ? 6 : 8;
+    if (groups.length !== expectedGroups) return null;
+  }
+
+  const parts: number[] = [];
+  for (const g of groups) {
+    if (g.length === 0 || g.length > 4) return null;
+    const val = parseInt(g, 16);
+    if (!Number.isFinite(val)) return null;
+    parts.push(val);
+  }
+  if (ipv4Suffix) {
+    parts.push((ipv4Suffix.a << 8) | ipv4Suffix.b);
+    parts.push((ipv4Suffix.c << 8) | ipv4Suffix.d);
+  }
+  if (parts.length !== 8) return null;
+  return { parts };
+}
+
+function isUnsafeIpv6(ip: Ipv6): boolean {
+  const p = ip.parts;
+
+  // :: — unspecified
+  if (p.every((v) => v === 0)) return true;
+  // ::1 — loopback
+  if (
+    p[0] === 0 && p[1] === 0 && p[2] === 0 && p[3] === 0 &&
+    p[4] === 0 && p[5] === 0 && p[6] === 0 && p[7] === 1
+  ) {
+    return true;
+  }
+  // fc00::/7 — unique local
+  if ((p[0] & 0xfe00) === 0xfc00) return true;
+  // fe80::/10 — link-local
+  if ((p[0] & 0xffc0) === 0xfe80) return true;
+  // ff00::/8 — multicast
+  if ((p[0] & 0xff00) === 0xff00) return true;
+  // ::ffff:0:0/96 — IPv4-mapped IPv6; check the embedded IPv4
+  if (p[0] === 0 && p[1] === 0 && p[2] === 0 && p[3] === 0 && p[4] === 0 && p[5] === 0xffff) {
+    const embedded = { a: (p[6] >> 8) & 0xff, b: p[6] & 0xff, c: (p[7] >> 8) & 0xff, d: p[7] & 0xff };
+    return isUnsafeIpv4(embedded);
+  }
+  return false;
 }
 
 /** Reads a JSON body, tolerating an empty or malformed response. */

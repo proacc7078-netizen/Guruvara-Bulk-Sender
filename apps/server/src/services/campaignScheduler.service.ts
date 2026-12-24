@@ -1,6 +1,8 @@
-import { prisma } from '../config/db';
-import { Prisma } from '@prisma/client';
+import { prisma as singletonPrisma } from '../config/db';
+import type { Prisma, PrismaClient } from '@prisma/client';
 import { createExecutionSnapshot } from '../utils/campaignExecution.util';
+import { isScheduleDeadlinePassed } from '../utils/istDeadline.util';
+import { isRestoreActive } from './backup/restoreGuard.service';
 
 /**
  * Phase 5.6 — Persistent campaign scheduler.
@@ -16,10 +18,11 @@ import { createExecutionSnapshot } from '../utils/campaignExecution.util';
  * - This service never sends anything. It does not import the WhatsApp adapter,
  *   the delivery service or any HTTP client: all delivery stays in the worker /
  *   executionDelivery.service.ts.
- * - Idempotency comes from the database, not from timing: CampaignExecution has
- *   `scheduleId String? @unique`, so at most one execution row can ever exist for
- *   a schedule. A concurrent creation surfaces as a P2002 unique violation and is
- *   treated as "already consumed" instead of creating a duplicate.
+ * - Scheduler idempotency uses the consumedAt marker and an existing-execution
+ *   lookup for the schedule. CampaignExecution.scheduleId is indexed but is not
+ *   unique, because a campaign may be run again and create additional executions.
+ *   The lookup avoids ordinary duplicate creation; it is not a database-level
+ *   uniqueness guarantee under concurrent API/scheduler creation.
  * - `scheduledAt` is already the normalized UTC instant produced by Phase 4.4's
  *   timezone resolution; the scheduler only compares that stored instant with the
  *   clock and never reinterprets the wall clock or the timezone.
@@ -98,10 +101,11 @@ export class CampaignSchedulerService {
 
   constructor(
     private readonly pollIntervalMs: number = readSchedulerPollIntervalMs(),
-    private readonly handoff: ExecutionHandoff = () => {},
+    private readonly handoff: ExecutionHandoff = () => { },
     private readonly clock: () => Date = () => new Date(),
-    private readonly batchSize: number = readSchedulerBatchSize()
-  ) {}
+    private readonly batchSize: number = readSchedulerBatchSize(),
+    private readonly prisma: PrismaClient = singletonPrisma
+  ) { }
 
   /** Starts the polling loop. A second call is a no-op (no duplicate loops). */
   start(): void {
@@ -152,14 +156,24 @@ export class CampaignSchedulerService {
     };
 
     if (this.processing) return result;
+    // Phase 4.4 restore gate: while a restore owns the database (or the guard
+    // is latched BLOCKED) the scheduler must not reconcile markers, create
+    // executions or hand work to the worker. Due schedules simply stay due.
+    if (isRestoreActive()) return result;
     this.processing = true;
 
     try {
       const now = this.clock();
 
+      // === Same-day IST deadline check for schedules ===
+      // Delegates to the shared istDeadline.util helper: 23:59:59.999 IST on
+      // the schedule's scheduledAt IST calendar day. After that instant the
+      // schedule is skipped for consumption (left as SCHEDULED, unconsumed).
+      // No automatic next-day carryover and no silent reschedule; the schedule
+      // remains visible to the operator for an explicit reschedule.
       result.reconciled = await this.reconcileConsumedSchedules(now);
 
-      const due = await prisma.campaignSchedule.findMany({
+      const due = await this.prisma.campaignSchedule.findMany({
         where: {
           status: 'SCHEDULED',
           consumedAt: null,
@@ -168,12 +182,20 @@ export class CampaignSchedulerService {
         },
         orderBy: [{ scheduledAt: 'asc' }, { id: 'asc' }],
         take: this.batchSize,
-        select: { id: true, campaignId: true },
+        select: { id: true, campaignId: true, scheduledAt: true },
       });
 
       result.scanned = due.length;
 
-      for (const schedule of due) {
+      // Filter out schedules whose IST deadline has passed
+      const dueWithinDeadline = due.filter((schedule) => {
+        return !isScheduleDeadlinePassed(schedule.scheduledAt, now);
+      });
+
+      // Update scanned count to reflect filtered schedules
+      result.scanned = dueWithinDeadline.length;
+
+      for (const schedule of dueWithinDeadline) {
         if (this.shuttingDown) break;
 
         const outcome = await this.consumeSchedule(schedule.id, schedule.campaignId, now);
@@ -229,12 +251,12 @@ export class CampaignSchedulerService {
     let snapshot: Awaited<ReturnType<typeof createExecutionSnapshot>>;
 
     try {
-      snapshot = await createExecutionSnapshot(campaignId);
+      snapshot = await createExecutionSnapshot(this.prisma, campaignId);
     } catch (error) {
       if (isUniqueConstraintFailure(error)) {
         // A concurrent cycle (or the execution API) created the execution first.
         // The newest execution for this schedule is the one that won.
-        const existing = await prisma.campaignExecution.findFirst({
+        const existing = await this.prisma.campaignExecution.findFirst({
           where: { scheduleId },
           orderBy: { createdAt: 'desc' },
         });
@@ -280,7 +302,7 @@ export class CampaignSchedulerService {
    * eventually consistent without ever touching an already-consumed row.
    */
   private async reconcileConsumedSchedules(now: Date): Promise<number> {
-    const rows = await prisma.campaignSchedule.findMany({
+    const rows = await this.prisma.campaignSchedule.findMany({
       where: { status: 'SCHEDULED', consumedAt: null, executions: { some: {} } },
       select: { id: true },
       take: this.batchSize,
@@ -298,7 +320,7 @@ export class CampaignSchedulerService {
    * makes the write idempotent and race-safe).
    */
   private async markConsumed(scheduleId: string, now: Date): Promise<boolean> {
-    const updated = await prisma.campaignSchedule.updateMany({
+    const updated = await this.prisma.campaignSchedule.updateMany({
       where: { id: scheduleId, consumedAt: null },
       data: { consumedAt: now, lastAttemptAt: now, lastError: null },
     });
@@ -313,7 +335,7 @@ export class CampaignSchedulerService {
     message: string
   ): Promise<void> {
     const lastError = `${code}: ${message}`.slice(0, MAX_SCHEDULER_ERROR_LENGTH);
-    await prisma.campaignSchedule.updateMany({
+    await this.prisma.campaignSchedule.updateMany({
       where: { id: scheduleId, consumedAt: null },
       data: { lastAttemptAt: now, lastError },
     });

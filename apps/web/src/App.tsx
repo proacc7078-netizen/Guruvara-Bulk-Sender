@@ -14,6 +14,7 @@ import CampaignEditor from './pages/CampaignEditor';
 import HistoryPage from './pages/History';
 import Settings from './pages/Settings';
 import Users from './pages/Users';
+import Safety from './pages/Safety';
 
 const queryClient = new QueryClient();
 
@@ -69,6 +70,7 @@ function App() {
           <Route path="/recipients/import" element={<ImportWizard />} />
           <Route path="/history" element={<HistoryPage />} />
           {/* Settings and Users are ADMIN-only (backend-enforced). */}
+<Route path="/safety" element={<Safety />} />
           <Route path="/settings" element={<AdminOnly><Settings /></AdminOnly>} />
           <Route path="/users" element={<AdminOnly><Users /></AdminOnly>} />
           <Route path="/" element={<Navigate to="/dashboard" replace />} />

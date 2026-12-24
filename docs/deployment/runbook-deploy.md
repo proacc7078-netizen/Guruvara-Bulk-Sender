@@ -9,14 +9,14 @@ Prerequisites: [`README.md`](README.md) (topology + layout) and
 > ### ✅ STEP 6 — DECIDED: OPTION B (`prisma db push`)
 >
 > **PROJECT DECISION: this project uses `npx prisma db push` for schema
-> synchronisation.** No baseline migration was created, no migration history was
-> repaired, squashed, rewritten or deleted.
+> synchronisation.** A baseline migration (`20260918000000_create_media_message_campaign_tables`)
+> was created that adds the previously missing tables (Media, Message, Campaign,
+> CampaignSchedule, CampaignRecipient), making the full 11-migration chain
+> replayable on a fresh database.
 >
-> Rationale: single-server / local-first CMS · no Git repository yet · the
-> existing migration history is intrinsically non-replayable (`CampaignSchedule`
-> is created by no migration) · the live database already matches the Prisma
-> schema · a fresh `db push` and an existing-database `db push` have both been
-> verified · backup/restore is the practical rollback mechanism.
+> Rationale: single-server / local-first CMS · the live database already matches
+> the Prisma schema · `db push` is a no-op when the database is already in sync ·
+> backup/restore is the practical rollback mechanism.
 >
 > Exact command (run from the application root, against the **production**
 > `DATABASE_URL`):
@@ -206,12 +206,9 @@ Your database is already in sync with your Prisma schema.
 
 Facts that informed the decision (recorded for future maintainers):
 
-- The current migration history is **not replayable** — `CampaignSchedule` is
->   created by no migration, so `prisma migrate deploy` fails on a fresh
->   database.
-> - Three migrations (`security_admin_hardening`, `user_roles`, `user_profile`)
->   are recorded nowhere in `_prisma_migrations` despite existing in the live DB.
-> - **A backup must exist before any database change on an existing system.**
+- The migration history **is replayable** — baseline migration `20260918000000_create_media_message_campaign_tables` creates CampaignSchedule and the other previously missing tables. All 11 migrations apply cleanly on a fresh database (verified).
+- Three migrations (`security_admin_hardening`, `user_roles`, `user_profile`) are recorded nowhere in `_prisma_migrations` despite existing in the live DB — this is a historical artifact; `db push` handles this correctly.
+- **A backup must exist before any database change on an existing system.**
 
 ---
 

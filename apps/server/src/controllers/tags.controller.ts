@@ -1,6 +1,7 @@
 import { Request, Response } from 'express';
 import { prisma } from '../config/db';
 import { recordAuditSafe } from '../services/audit.service';
+import { activityBackup } from '../services/backup/backup.activity';
 
 export const getTags = async (req: Request, res: Response) => {
   try {
@@ -36,6 +37,7 @@ export const createTag = async (req: Request, res: Response) => {
 
     const tag = await prisma.tag.create({ data: { name: trimmedName } });
     recordAuditSafe('TAG_CREATE', req, { tagId: tag.id, name: tag.name });
+    activityBackup.schedule('tag-create');
     return res.json({ success: true, data: tag });
   } catch (error) {
     return res.status(500).json({ success: false, error: { code: 'INTERNAL_ERROR', message: 'Failed to create tag' } });
@@ -70,6 +72,7 @@ export const updateTag = async (req: Request, res: Response) => {
     // Renaming preserves recipient relationships (RecipientTag rows reference tagId, which is unchanged)
     const tag = await prisma.tag.update({ where: { id: tagId }, data: { name: trimmedName } });
     recordAuditSafe('TAG_UPDATE', req, { tagId: tag.id, previousName: existingTag.name, name: tag.name });
+    activityBackup.schedule('tag-update');
     return res.json({ success: true, data: tag });
   } catch (error) {
     return res.status(500).json({ success: false, error: { code: 'INTERNAL_ERROR', message: 'Failed to update tag' } });
@@ -85,6 +88,12 @@ export const deleteTag = async (req: Request, res: Response) => {
     const existingTag = await prisma.tag.findUnique({ where: { id: tagId } });
     if (!existingTag) {
       return res.status(404).json({ success: false, error: { code: 'NOT_FOUND', message: 'Tag not found' } });
+    }
+
+    // Activity-triggered safety backup before destructive tag deletion
+    const preBackup = await activityBackup.beforeDestructive('tag-delete');
+    if (!preBackup.ok && preBackup.error !== 'deferred') {
+      return res.status(500).json({ success: false, error: { code: 'BACKUP_FAILED', message: preBackup.error || 'Pre-delete backup failed' } });
     }
 
     // RecipientTag records are cascade-deleted automatically via the

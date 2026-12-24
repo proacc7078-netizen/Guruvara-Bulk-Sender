@@ -217,6 +217,48 @@ export function validateOfficialConfig(config: WhatsAppOfficialConfig): void {
  *
  * Phase 7.1 — widened to cover OpenWA as well; the check itself is unchanged.
  */
+
+/** Reads a non-negative integer env var, falling back to a default. */
+function readNonNegativeIntEnv(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw !== undefined) {
+    const parsed = parseInt(raw, 10);
+    if (!isNaN(parsed) && parsed >= 0) {
+      return parsed;
+    }
+  }
+  return fallback;
+}
+
+/** Fallback provider-wide cooldown (ms) for a 429 with no usable Retry-After. */
+export function get429FallbackCooldownMs(): number {
+  return readNonNegativeIntEnv('WHATSAPP_429_FALLBACK_COOLDOWN_MS', 5 * 60 * 1000);
+}
+
+/** Cooldown (ms) applied when the provider session is not ready (409). */
+export function get409SessionCooldownMs(): number {
+  return readNonNegativeIntEnv('WHATSAPP_409_SESSION_COOLDOWN_MS', 60 * 1000);
+}
+
+/** Consecutive provider failures that open the circuit breaker. */
+export function getCircuitBreakerThreshold(): number {
+  return readNonNegativeIntEnv('WHATSAPP_CIRCUIT_BREAKER_THRESHOLD', 5);
+}
+
+/** How long (ms) the breaker stays open before a recovery probe is allowed. */
+export function getCircuitBreakerOpenDurationMs(): number {
+  return readNonNegativeIntEnv('WHATSAPP_CIRCUIT_BREAKER_OPEN_MS', 5 * 60 * 1000);
+}
+
+/** Hard upper bound (ms) for any cooldown. */
+export function getMaxCooldownMs(): number {
+  return readNonNegativeIntEnv('WHATSAPP_MAX_COOLDOWN_MS', 60 * 60 * 1000);
+}
+
+/** Interval (ms) between half-open recovery probes. */
+export function getRecoveryProbeIntervalMs(): number {
+  return readNonNegativeIntEnv('WHATSAPP_RECOVERY_PROBE_INTERVAL_MS', 30 * 1000);
+}
 export function isProviderConfigured(
   config: WhatsAppProviderConfig
 ): config is WhatsAppOfficialConfig | WhatsAppOpenWAConfig {

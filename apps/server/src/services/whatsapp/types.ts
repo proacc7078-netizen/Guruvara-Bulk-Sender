@@ -23,6 +23,7 @@ export interface SendResult {
     type?: string;
     message?: string;
     httpStatus?: number;
+    retryAfterSeconds?: number;
   };
 }
 

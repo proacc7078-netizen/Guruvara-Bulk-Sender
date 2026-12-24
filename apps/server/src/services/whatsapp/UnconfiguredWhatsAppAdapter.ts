@@ -6,7 +6,6 @@ import {
   MessageStatus,
   WhatsAppVerificationResult,
 } from './types';
-import { WhatsAppProviderNotConfiguredError } from './errors';
 
 export class UnconfiguredWhatsAppAdapter implements WhatsAppAdapter {
   async getStatus(): Promise<ConnectionStatus> {
@@ -14,9 +13,7 @@ export class UnconfiguredWhatsAppAdapter implements WhatsAppAdapter {
   }
 
   async connect(): Promise<void> {
-    throw new WhatsAppProviderNotConfiguredError(
-      'WhatsApp provider is not configured. Cannot connect.'
-    );
+    // No provider to connect; safe no-op matching getStatus().
   }
 
   async disconnect(): Promise<void> {
@@ -24,9 +21,11 @@ export class UnconfiguredWhatsAppAdapter implements WhatsAppAdapter {
   }
 
   async sendText(recipient: string, message: string): Promise<SendResult> {
-    throw new WhatsAppProviderNotConfiguredError(
-      'WhatsApp provider is not configured. Cannot send text.'
-    );
+    return {
+      success: false,
+      errorCode: 'WHATSAPP_PROVIDER_NOT_CONFIGURED',
+      errorMessage: 'WhatsApp provider is not configured. Message was not attempted.',
+    };
   }
 
   async sendMedia(
@@ -34,15 +33,15 @@ export class UnconfiguredWhatsAppAdapter implements WhatsAppAdapter {
     media: MediaPayload,
     caption?: string
   ): Promise<SendResult> {
-    throw new WhatsAppProviderNotConfiguredError(
-      'WhatsApp provider is not configured. Cannot send media.'
-    );
+    return {
+      success: false,
+      errorCode: 'WHATSAPP_PROVIDER_NOT_CONFIGURED',
+      errorMessage: 'WhatsApp provider is not configured. Media was not attempted.',
+    };
   }
 
   async getMessageStatus(providerMessageId: string): Promise<MessageStatus> {
-    throw new WhatsAppProviderNotConfiguredError(
-      'WhatsApp provider is not configured. Cannot get message status.'
-    );
+    return 'UNKNOWN';
   }
 
   async verifyConnection(): Promise<WhatsAppVerificationResult> {

@@ -1,4 +1,5 @@
 import { Request } from 'express';
+import { PrismaClient } from '@prisma/client';
 import { prisma } from '../config/db';
 
 const SENSITIVE_KEYS = new Set([
@@ -36,9 +37,10 @@ function sanitizeMetadata(value: unknown, key = ''): unknown {
 export async function recordAudit(
   action: string,
   req?: Request,
-  metadata: Record<string, unknown> = {}
+  metadata: Record<string, unknown> = {},
+  prismaClient: Pick<PrismaClient, 'auditLog'> = prisma
 ): Promise<void> {
-  await prisma.auditLog.create({
+  await prismaClient.auditLog.create({
     data: {
       action,
       actorUserId: req?.session?.userId ?? null,

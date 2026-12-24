@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import axios from 'axios';
 import {
-  LayoutDashboard, Users, MessageSquare, Calendar, History, Settings, UserCog,
+  LayoutDashboard, Users, MessageSquare, Calendar, History, Settings, UserCog, ShieldAlert,
   LogOut, Menu, X, type LucideIcon,
 } from 'lucide-react';
 import { clsx } from 'clsx';
@@ -33,12 +33,13 @@ const navigation: NavItem[] = [
   // Pre-deployment role boundary: Settings is ADMIN-only. The backend already
   // rejects PRO with 403; this keeps it out of the PRO sidebar as well.
   { name: 'Settings', href: '/settings', icon: Settings, adminOnly: true },
+  { name: 'Safety', href: '/safety', icon: ShieldAlert },
 ];
 
 const sections: NavSection[] = [
   { label: 'Overview', items: navigation.filter((i) => i.href === '/dashboard') },
   { label: 'Manage', items: navigation.filter((i) => ['/recipients', '/messages', '/campaigns', '/history'].includes(i.href)) },
-  { label: 'Administration', items: navigation.filter((i) => ['/users', '/settings'].includes(i.href)) },
+  { label: 'Administration', items: navigation.filter((i) => ['/users', '/settings', '/safety'].includes(i.href)) },
 ];
 
 /**

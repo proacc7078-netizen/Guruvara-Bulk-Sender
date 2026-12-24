@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import axios from 'axios';
 import { Sidebar } from '../components/Sidebar';
 import { AlertCircle, ArrowRight, CalendarClock, CheckCircle, Clock3, Eye, FileSpreadsheet, Megaphone, Plus, RefreshCw, Send, TriangleAlert, UserCheck, Users, XCircle } from 'lucide-react';
@@ -25,12 +25,66 @@ interface RecentActivityItem {
   updatedAt: string;
 }
 
+interface DeliveryFunnel {
+  providerAccepted: number;
+  delivered: number;
+  read: number;
+  failed: number;
+  uncertain: number;
+  ambiguous: number;
+  expired: number;
+  pending: number;
+  inFlight: number;
+}
+
+interface ExecutionProgress {
+  executionId: string;
+  campaignName: string;
+  totalRecipients: number;
+  pendingRecipients: number;
+  currentlyProcessing: number;
+  providerAcceptedSends: number;
+  deliveredRecipients: number;
+  readRecipients: number;
+  failedRecipients: number;
+  uncertainRecipients: number;
+  ambiguousRecipients: number;
+  expiredRecipients: number;
+  progressPercent: number;
+  completionEstimate: {
+    text: string;
+    minutesRemaining: number | null;
+    estimatedAt: string | null;
+    isEstimate: boolean;
+  };
+}
+
+interface ExpiredSchedule {
+  campaignName: string;
+  campaignId: string;
+  scheduledAt: string;
+  timezone: string;
+  scheduleId: string;
+  expiredStatus: string;
+  operatorActionRequired: boolean;
+}
+
 interface DashboardData {
   generatedAt: string;
+  provider: {
+    provider: string;
+    providerAuthFailed: boolean;
+    blocked: { blocked: boolean; reason: string };
+    connection: { status: string };
+  };
   totals: { totalRecipients: number; activeRecipients: number; scheduledCampaigns: number };
   todayCounts: { sentToday: number; deliveredToday: number; readToday: number; failedToday: number };
   nextScheduledCampaign: NextScheduledCampaign | null;
   recentActivity: RecentActivityItem[];
+  executionProgress: ExecutionProgress[];
+  deliveryFunnel: DeliveryFunnel;
+  completionEstimates: Array<{ text: string; isEstimate: boolean }>;
+  expiredScheduledCampaigns: ExpiredSchedule[];
 }
 
 function formatDateTime(iso: string, timezone?: string): string {
@@ -135,6 +189,26 @@ export default function Dashboard() {
   const deliveredToday = data?.todayCounts.deliveredToday ?? 0;
   const readToday = data?.todayCounts.readToday ?? 0;
   const failedToday = data?.todayCounts.failedToday ?? 0;
+  const executionProgress = data?.executionProgress ?? [];
+  const deliveryFunnel = data?.deliveryFunnel ?? {
+    providerAccepted: 0,
+    delivered: 0,
+    read: 0,
+    failed: 0,
+    uncertain: 0,
+    ambiguous: 0,
+    expired: 0,
+    pending: 0,
+    inFlight: 0,
+  };
+  const expiredSchedules = data?.expiredScheduledCampaigns ?? [];
+  const providerHealth = data?.provider;
+  const providerBlocked = Boolean(providerHealth?.blocked?.blocked);
+  const providerUnavailable = providerHealth?.connection?.status === 'UNAVAILABLE';
+  const providerWarning = providerBlocked || providerHealth?.providerAuthFailed === true || providerUnavailable;
+
+  const formatCount = (value: number | null | undefined) =>
+    (Number.isFinite(value) ? Number(value) : 0).toLocaleString('en-US');
 
   const attentionItems: {
     title: string;
@@ -242,6 +316,229 @@ export default function Dashboard() {
               hint={`${readToday.toLocaleString('en-US')} read · ${failedToday.toLocaleString('en-US')} failed`}
             />
           </div>
+
+          <section
+            className="app-card app-card-padded space-y-3"
+            aria-label="Provider Health"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="card-title">Provider Health</h2>
+                <p className="meta-text mt-0.5">
+                  Read-only connection and recovery status. Recovery actions require an admin in Settings.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <span
+                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-semibold ${
+                    providerWarning
+                      ? 'border-destructive/40 bg-destructive/10 text-destructive'
+                      : 'border-success/40 bg-success/10 text-success'
+                  }`}
+                >
+                  <span className={`h-1.5 w-1.5 rounded-full ${providerWarning ? 'bg-destructive' : 'bg-success'}`} aria-hidden="true" />
+                  {providerBlocked ? 'Blocked' : providerHealth?.providerAuthFailed ? 'Auth failed' : providerUnavailable ? 'Unavailable' : 'Healthy'}
+                </span>
+                {providerHealth ? (
+                  <Link
+                    to="/settings"
+                    className="text-xs font-semibold text-primary hover:underline"
+                  >
+                    Manage
+                  </Link>
+                ) : null}
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+              <div className="rounded-lg border border-border bg-card px-3 py-2.5">
+                <p className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">Provider</p>
+                <p className="mt-1 truncate text-sm font-semibold text-foreground">{providerHealth?.provider ?? 'unknown'}</p>
+              </div>
+              <div className="rounded-lg border border-border bg-card px-3 py-2.5">
+                <p className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">Connection</p>
+                <p className={`mt-1 text-sm font-semibold ${providerUnavailable ? 'text-destructive' : 'text-foreground'}`}>
+                  {providerHealth?.connection?.status ?? 'UNAVAILABLE'}
+                </p>
+              </div>
+              <div className="rounded-lg border border-border bg-card px-3 py-2.5">
+                <p className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">Auth</p>
+                <p className={`mt-1 text-sm font-semibold ${providerHealth?.providerAuthFailed ? 'text-destructive' : 'text-foreground'}`}>
+                  {providerHealth?.providerAuthFailed ? 'Failed' : 'Healthy'}
+                </p>
+              </div>
+              <div className="rounded-lg border border-border bg-card px-3 py-2.5">
+                <p className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">Blocked</p>
+                <p className={`mt-1 text-sm font-semibold ${providerBlocked ? 'text-destructive' : 'text-foreground'}`}>
+                  {providerBlocked ? 'Yes' : 'No'}
+                </p>
+              </div>
+            </div>
+            {providerWarning && providerHealth?.blocked?.reason ? (
+              <p className="text-xs font-normal text-destructive">{providerHealth.blocked.reason}</p>
+            ) : null}
+          </section>
+
+          {/* Execution-level progress: executions are shown as units; no synthetic batch IDs are created. */}
+          <section className="space-y-4" aria-label="Execution Progress">
+            <div className="flex flex-wrap items-end justify-between gap-2">
+              <div>
+                <h2 className="card-title">Execution Progress</h2>
+                <p className="meta-text mt-0.5">Live recipient status for each active campaign execution.</p>
+              </div>
+              <span className="text-xs font-medium text-muted-foreground">
+                {executionProgress.length} active {executionProgress.length === 1 ? 'execution' : 'executions'}
+              </span>
+            </div>
+            {executionProgress.length > 0 ? (
+              <div className="grid grid-cols-1 gap-4">
+                {executionProgress.map((execution) => {
+                  const progress = Math.min(100, Math.max(0,
+                    Number.isFinite(execution.progressPercent) ? execution.progressPercent : 0
+                  ));
+                  const statusMetrics = [
+                    ['Pending', execution.pendingRecipients],
+                    ['Processing', execution.currentlyProcessing],
+                    ['Provider accepted', execution.providerAcceptedSends],
+                    ['Delivered', execution.deliveredRecipients],
+                    ['Read', execution.readRecipients],
+                    ['Failed', execution.failedRecipients],
+                    ['Uncertain', execution.uncertainRecipients],
+                    ['Ambiguous', execution.ambiguousRecipients],
+                    ['Expired', execution.expiredRecipients],
+                  ] as const;
+
+                  return (
+                    <article key={execution.executionId} className="app-card app-card-padded space-y-4">
+                      <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+                        <div className="min-w-0">
+                          <h3 className="text-sm font-bold text-foreground">{execution.campaignName}</h3>
+                          <p className="meta-text mt-1 font-mono">Execution {execution.executionId}</p>
+                        </div>
+                        <div className="shrink-0 text-left sm:text-right">
+                          <p className="text-xl font-bold tabular-nums text-foreground">{progress.toFixed(1)}%</p>
+                          <p className="meta-text">{formatCount(execution.totalRecipients)} recipients</p>
+                        </div>
+                      </div>
+                      <div
+                        className="h-2.5 overflow-hidden rounded-full bg-muted"
+                        role="progressbar"
+                        aria-label={`${execution.campaignName} progress`}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-valuenow={progress}
+                      >
+                        <div className="h-full rounded-full bg-primary transition-all" style={{ width: `${progress}%` }} />
+                      </div>
+                      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 xl:grid-cols-8">
+                        {statusMetrics.map(([label, value]) => (
+                          <div key={label} className="rounded-lg border border-border bg-card px-3 py-2.5">
+                            <p className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">{label}</p>
+                            <p className="mt-1 text-lg font-bold tabular-nums text-foreground">{formatCount(value)}</p>
+                          </div>
+                        ))}
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="app-card app-card-padded">
+                <p className="text-sm text-muted-foreground">No active campaign executions.</p>
+              </div>
+            )}
+          </section>
+
+          {/* These are distinct status counts, not additive funnel stages. */}
+          <section className="app-card app-card-padded space-y-4" aria-label="Delivery Funnel">
+            <div>
+              <h2 className="card-title">Delivery Funnel</h2>
+              <p className="meta-text mt-0.5">Execution-level recipient status snapshot. Counts reflect each active execution's recipients and should not be added together as unique people across campaigns.</p>
+            </div>
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+              {([
+                ['Provider accepted', deliveryFunnel.providerAccepted, 'text-info'],
+                ['Delivered', deliveryFunnel.delivered, 'text-success'],
+                ['Read', deliveryFunnel.read, 'text-success'],
+                ['Failed', deliveryFunnel.failed, 'text-destructive'],
+                ['Uncertain', deliveryFunnel.uncertain, 'text-warning'],
+                ['Ambiguous', deliveryFunnel.ambiguous, 'text-warning'],
+                ['Expired', deliveryFunnel.expired, 'text-muted-foreground'],
+                ['Pending', deliveryFunnel.pending, 'text-foreground'],
+                ['In flight', deliveryFunnel.inFlight, 'text-primary'],
+              ] as const).map(([label, value, tone]) => (
+                <div key={label} className="rounded-lg border border-border bg-card p-3">
+                  <p className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">{label}</p>
+                  <p className={`mt-1 text-2xl font-bold tabular-nums ${tone}`}>{formatCount(value)}</p>
+                </div>
+              ))}
+            </div>
+          </section>
+
+          <section className="app-card app-card-padded space-y-4" aria-label="Completion Estimates">
+            <div>
+              <h2 className="card-title">Estimated Completion</h2>
+              <p className="meta-text mt-0.5">Provider-acceptance throughput estimates; actual completion times may vary.</p>
+            </div>
+            {executionProgress.length > 0 ? (
+              <div className="divide-y divide-border">
+                {executionProgress.map((execution) => (
+                  <div key={execution.executionId} className="flex flex-col gap-1 py-3 first:pt-0 last:pb-0 sm:flex-row sm:items-center sm:justify-between">
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold text-foreground">{execution.campaignName}</p>
+                      <p className="meta-text font-mono">{execution.executionId}</p>
+                    </div>
+                    <div className="sm:max-w-[55%] sm:text-right">
+                      <p className="text-sm font-medium text-foreground">
+                        {execution.completionEstimate?.text || 'Estimate unavailable'}
+                      </p>
+                      <p className="meta-text">Estimate only · based on recent provider-accepted sends</p>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="text-sm text-muted-foreground">No active executions to estimate.</p>
+            )}
+          </section>
+
+          <section className="app-card app-card-padded space-y-4" aria-label="Expired Scheduled Campaigns">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="card-title">Expired Scheduled Campaigns</h2>
+                <p className="meta-text mt-0.5">These schedules passed their same-day IST delivery deadline.</p>
+              </div>
+              <span className="rounded-full border border-warning/40 bg-warning/10 px-2.5 py-1 text-xs font-semibold text-warning">
+                {expiredSchedules.length} require review
+              </span>
+            </div>
+            {expiredSchedules.length > 0 ? (
+              <div className="space-y-3">
+                {expiredSchedules.map((schedule) => (
+                  <div key={schedule.scheduleId} className="flex flex-col gap-2 rounded-lg border border-warning/30 bg-warning/5 p-3.5 sm:flex-row sm:items-center sm:justify-between">
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold text-foreground">{schedule.campaignName}</p>
+                      <p className="meta-text mt-1">
+                        Scheduled {formatDateTime(schedule.scheduledAt, schedule.timezone)} · {schedule.timezone}
+                      </p>
+                      <p className="meta-text mt-1">Schedule {schedule.scheduleId}</p>
+                    </div>
+                    <div className="flex shrink-0 flex-col items-start gap-1 sm:items-end">
+                      <span className="rounded-full border border-warning/40 bg-warning/10 px-2.5 py-1 text-xs font-semibold text-warning">
+                        {schedule.expiredStatus || 'Expired'}
+                      </span>
+                      {schedule.operatorActionRequired ? (
+                        <span className="text-xs font-semibold text-warning">Operator action required</span>
+                      ) : (
+                        <span className="text-xs text-muted-foreground">No action currently flagged</span>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="text-sm text-muted-foreground">No expired scheduled campaigns require attention.</p>
+            )}
+          </section>
 
           <div className="grid grid-cols-1 items-start gap-6 xl:grid-cols-12">
             <section className="app-card overflow-hidden xl:col-span-8" aria-label="Recent Campaign Activity">

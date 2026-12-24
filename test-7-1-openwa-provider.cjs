@@ -161,7 +161,7 @@ async function main() {
   const deliverySrc = h.src(path.join(h.REPO_ROOT, 'apps/server/src/services/executionDelivery.service.ts'));
   const workerSrc = h.src(path.join(h.REPO_ROOT, 'apps/server/src/services/executionQueueWorker.ts'));
   const registrySrc = h.src(path.join(h.REPO_ROOT, 'apps/server/src/services/whatsapp/whatsappProvider.ts')) +
-    h.src(path.join(h.REPO_ROOT, 'apps/server/src/services/whatsapp/provider.ts'));
+    h.src(path.join(h.REPO_ROOT, 'apps/server/src/services/whatsapp/whatsappProvider.ts'));
   check('26 delivery path stays provider-neutral and the worker never selects OpenWA directly',
     /whatsappProviderRegistry\.getAdapter\(\)/.test(deliverySrc) &&
     !/OpenWAWhatsAppAdapter|OfficialWhatsAppAdapter|UnconfiguredWhatsAppAdapter/.test(deliverySrc) &&

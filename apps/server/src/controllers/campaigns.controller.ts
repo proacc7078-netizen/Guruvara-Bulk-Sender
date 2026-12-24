@@ -7,6 +7,7 @@ import {
   CampaignNotFoundError,
   deleteCampaignForce,
 } from '../services/campaignDelete.service';
+import { activityBackup } from '../services/backup/backup.activity';
 
 const ALLOWED_STATUSES = ['DRAFT', 'READY', 'ARCHIVED'];
 const MAX_NAME_LENGTH = 200;
@@ -143,6 +144,7 @@ export const createCampaign = async (req: Request, res: Response) => {
     });
 
     recordAuditSafe('CAMPAIGN_CREATE', req, { campaignId: campaign.id, status: campaign.status });
+    activityBackup.schedule('campaign-create');
 
     return res.status(201).json({ success: true, data: campaign });
   } catch (error) {
@@ -228,6 +230,7 @@ export const updateCampaign = async (req: Request, res: Response) => {
     });
 
     recordAuditSafe('CAMPAIGN_UPDATE', req, { campaignId: campaign.id, status: campaign.status });
+    activityBackup.schedule('campaign-update');
 
     return res.json({ success: true, data: campaign });
   } catch (error) {

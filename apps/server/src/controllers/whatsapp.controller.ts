@@ -1,12 +1,11 @@
 import { Request, Response, RequestHandler } from 'express';
 import { createWhatsAppAdapterForConfig } from '../services/whatsapp/whatsappProvider';
-import {
-  isOfficialProviderConfigured,
-  resolveWhatsAppConfigState,
-  summarizeOpenWAConfig,
-  type WhatsAppOpenWAConfig,
-  type WhatsAppOfficialConfig,
-} from '../services/whatsapp/config';
+import { isSendingBlocked } from '../services/globalStop.service';
+import { checkProviderEligibility } from '../services/cooldown.service';
+import { isOfficialProviderConfigured, resolveWhatsAppConfigState, summarizeOpenWAConfig, type WhatsAppOpenWAConfig, type WhatsAppOfficialConfig } from '../services/whatsapp/config';
+import { recordAuditSafe } from '../services/audit.service';
+import { getActiveRestoreId, isRestoreActive } from '../services/backup/restoreGuard.service';
+
 
 /**
  * Phase 5.3 — POST /api/whatsapp/send-test (authenticated).
@@ -16,6 +15,20 @@ import {
  */
 export const sendTest: RequestHandler = async (req, res, next) => {
   try {
+    // Phase 4.4: no provider call (this endpoint has no claim/in-flight
+    // record) may start while a restore owns the database. The HTTP guard
+    // already refuses the route in that window; this is the defense-in-depth
+    // check for direct/direct-mounted invocations, first thing.
+    if (isRestoreActive()) {
+      res.status(503).json({
+        success: false,
+        errorCode: 'RESTORE_IN_PROGRESS',
+        errorMessage: 'Database restore in progress. Please retry.',
+        restoreId: getActiveRestoreId(),
+      });
+      return;
+    }
+
     const { rawProvider, config, error } = resolveWhatsAppConfigState();
 
     if (!config || error || !isOfficialProviderConfigured(config)) {
@@ -31,6 +44,28 @@ export const sendTest: RequestHandler = async (req, res, next) => {
         success: false,
         errorCode: 'WHATSAPP_CONFIGURATION_INVALID',
         errorMessage: 'Official WhatsApp provider configuration is incomplete.',
+      });
+      return;
+    }
+
+    // Global STOP enforcement: no provider request (including this test send)
+    // may start while the global sending stop is active. Fails closed.
+    if (await isSendingBlocked()) {
+      res.status(503).json({
+        success: false,
+        errorCode: 'WHATSAPP_PROVIDER_UNAVAILABLE',
+        errorMessage: 'Global sending stop is active.',
+      });
+      return;
+    }
+
+    // Provider-level cooldown / circuit-breaker eligibility (fail closed).
+    const eligibility = await checkProviderEligibility();
+    if (!eligibility.eligible) {
+      res.status(503).json({
+        success: false,
+        errorCode: 'WHATSAPP_PROVIDER_UNAVAILABLE',
+        errorMessage: 'Provider temporarily unavailable (cooldown or circuit breaker).',
       });
       return;
     }
@@ -55,7 +90,41 @@ export const sendTest: RequestHandler = async (req, res, next) => {
     }
 
     const adapter = createWhatsAppAdapterForConfig(config);
+
+    // Final recheck immediately before the provider call: a STOP or provider
+    // auth/cooldown latch that landed while this request was being validated
+    // must still prevent the test send. Fail closed on any read error.
+    let finalBlocked = false;
+    let finalBlockCode = 'GLOBAL_STOP';
+    try {
+      if (await isSendingBlocked()) {
+        finalBlocked = true;
+        finalBlockCode = 'GLOBAL_STOP';
+      } else if (!(await checkProviderEligibility()).eligible) {
+        finalBlocked = true;
+        finalBlockCode = 'PROVIDER_NOT_ELIGIBLE';
+      }
+    } catch {
+      finalBlocked = true;
+      finalBlockCode = 'GLOBAL_STOP';
+    }
+    if (finalBlocked) {
+      recordAuditSafe('WHATSAPP_TEST_SEND_BLOCKED', req, { success: false, errorCode: finalBlockCode });
+      res.status(503).json({
+        success: false,
+        errorCode: 'WHATSAPP_PROVIDER_UNAVAILABLE',
+        errorMessage: 'Global sending stop is active or provider is not eligible.',
+      });
+      return;
+    }
+
     const result = await adapter.sendText(to, message);
+    // Audit action/result/error code only — never recipient, message content,
+    // credentials, or provider identifiers.
+    recordAuditSafe('WHATSAPP_TEST_SEND', req, {
+      success: result.success,
+      errorCode: result.errorCode ?? null,
+    });
     if (result.success) {
       res.json(result);
       return;

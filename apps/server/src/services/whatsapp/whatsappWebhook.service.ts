@@ -1,5 +1,8 @@
 import { prisma } from '../../config/db';
+import type { PrismaClient } from '@prisma/client';
 import { validateWebhookConfig, loadWhatsAppWebhookConfig } from './config';
+import { settleInFlightInTx } from '../globalStop.service';
+import { recordAudit } from '../audit.service';
 
 export type WhatsAppWebhookStatus = 'SENT' | 'DELIVERED' | 'READ' | 'FAILED';
 
@@ -166,9 +169,10 @@ export function isValidStatusTransition(currentStatus: string, newStatus: WhatsA
  * Finds an execution recipient by provider message ID.
  */
 export async function findRecipientByProviderMessageId(
-  providerMessageId: string
+  providerMessageId: string,
+  client: PrismaClient = prisma
 ): Promise<{ executionId: string; recipientId: string; status: string } | null> {
-  const recipient = await prisma.campaignExecutionRecipient.findFirst({
+  const recipient = await client.campaignExecutionRecipient.findFirst({
     where: { providerMessageId },
     select: { executionId: true, recipientId: true, status: true },
   });
@@ -189,84 +193,162 @@ export async function findRecipientByProviderMessageId(
 export async function updateRecipientStatus(
   executionId: string,
   recipientId: string,
-  event: NormalizedWebhookEvent
+  event: NormalizedWebhookEvent,
+  client: PrismaClient = prisma
 ): Promise<{ updated: boolean; oldStatus: string; newStatus: string }> {
-  const current = await prisma.campaignExecutionRecipient.findUnique({
-    where: { executionId_recipientId: { executionId, recipientId } },
-    select: { status: true, attemptCount: true, nextAttemptAt: true, sentAt: true, deliveredAt: true, readAt: true },
+  return client.$transaction(async (tx) => {
+    const current = await tx.campaignExecutionRecipient.findUnique({
+      where: { executionId_recipientId: { executionId, recipientId } },
+      select: {
+        status: true,
+        attemptCount: true,
+        nextAttemptAt: true,
+        sentAt: true,
+        deliveredAt: true,
+        readAt: true,
+        errorCode: true,
+        providerMessageId: true,
+      },
+    });
+
+    if (!current) {
+      return { updated: false, oldStatus: '', newStatus: '' };
+    }
+
+    const currentStatus = current.status.toUpperCase();
+
+    // Check monotonic progression
+    if (!isValidStatusTransition(currentStatus, event.status)) {
+      // Backward/contradictory evidence (e.g. DELIVERED arriving after an
+      // operator resolved the recipient as FAILED) must not move the stored
+      // status, but it is preserved in the audit log so the evidence is
+      // never silently lost. The in-flight row and send claim are untouched.
+      await recordAudit(
+        'WEBHOOK_CONTRADICTORY_EVIDENCE',
+        undefined,
+        {
+          executionId,
+          recipientId,
+          providerMessageId: event.providerMessageId,
+          webhookStatus: event.status,
+          currentStatus: current.status,
+          errorCode: current.errorCode,
+          webhookErrorCode: event.errorCode ?? null,
+          webhookErrorMessage: event.errorMessage ?? null,
+        },
+        tx
+      );
+      return { updated: false, oldStatus: current.status, newStatus: current.status };
+    }
+
+    // Special case: an operator-resolved FAILED recipient receiving a FAILED
+    // webhook stays FAILED with the operator marker; positive evidence was
+    // already handled above as contradictory and status can never regress.
+    const isOperatorResolvedFailed =
+      current.status === 'FAILED' && current.errorCode === 'OPERATOR_RESOLVED_FAILED';
+
+    // Prepare update data
+    const updateData: Record<string, unknown> = {
+      status: event.status,
+    };
+
+    // Clear retry scheduling on any terminal webhook status
+    if (event.status === 'SENT' || event.status === 'DELIVERED' || event.status === 'READ') {
+      updateData.nextAttemptAt = null;
+      updateData.errorCode = null;
+      updateData.errorMessage = null;
+    } else if (event.status === 'FAILED') {
+      // Preserve webhook error information. A webhook FAILED alone NEVER
+      // releases the send claim and never makes the recipient auto-resendable
+      // (providerMessageId is present, which blocks claim reuse), so this
+      // cannot cause a duplicate delivery.
+      updateData.webhookErrorCode = event.errorCode ?? null;
+      updateData.webhookErrorMessage = event.errorMessage ?? null;
+      updateData.nextAttemptAt = null;
+      if (!isOperatorResolvedFailed) {
+        updateData.errorCode = event.errorCode ?? 'WEBHOOK_FAILED';
+      }
+    }
+
+    // Add timestamps. An already-recorded delivery/read instant is never
+    // overwritten: duplicate or replayed webhooks (OpenWA retries) and stale
+    // out-of-order events must not rewrite the original observation. First wins.
+    if (event.status === 'DELIVERED' && !current.deliveredAt) {
+      updateData.deliveredAt = event.timestamp ?? new Date();
+    }
+    if (event.status === 'READ' && !current.readAt) {
+      updateData.readAt = event.timestamp ?? new Date();
+    }
+
+    // Enforce the status invariant against the timestamps that will be persisted.
+    // A READ event with no prior DELIVERED still yields READ, and the status can
+    // never end up weaker than the evidence already recorded.
+    //
+    // `event.status` (NOT the previous status) is passed in as the fallback: a
+    // terminal FAILED event never carries sentAt/deliveredAt/readAt, so
+    // resolveDeliveryStatus() falls through to this value. Passing the previous
+    // status here made FAILED a no-op — the error was captured but the status
+    // stayed at its old value (SENT/PENDING) and the execution never failed.
+    const effectiveStatus = isOperatorResolvedFailed
+      ? 'FAILED'
+      : resolveDeliveryStatus({
+          status: event.status,
+          sentAt: current.sentAt ?? (event.status === 'SENT' || event.status === 'DELIVERED' || event.status === 'READ'
+            ? (event.timestamp ?? new Date())
+            : null),
+          deliveredAt: (updateData.deliveredAt as Date | undefined) ?? current.deliveredAt,
+          readAt: (updateData.readAt as Date | undefined) ?? current.readAt,
+        }).status;
+    updateData.status = effectiveStatus;
+
+    await tx.campaignExecutionRecipient.update({
+      where: { executionId_recipientId: { executionId, recipientId } },
+      data: updateData,
+    });
+
+    // In-flight settlement in the same transaction. The send claim is NEVER
+    // deleted here: claim retention is what prevents any later execution or
+    // manual resend from handing this recipient to the provider again.
+    if (effectiveStatus === 'SENT' || effectiveStatus === 'DELIVERED' || effectiveStatus === 'READ') {
+      await settleInFlightInTx(tx, executionId, recipientId, 'COMPLETED', ['IN_FLIGHT', 'AMBIGUOUS']);
+    } else if (effectiveStatus === 'FAILED' && !isOperatorResolvedFailed) {
+      await settleInFlightInTx(tx, executionId, recipientId, 'FAILED', ['IN_FLIGHT', 'AMBIGUOUS']);
+    }
+
+    // Contradictory evidence: the webhook said one thing, stronger stored
+    // evidence (or an operator resolution) kept a different status. Preserve
+    // the provider evidence in the audit log even though the status stands.
+    if (event.status !== effectiveStatus) {
+      await recordAudit(
+        'WEBHOOK_CONTRADICTORY_EVIDENCE',
+        undefined,
+        {
+          executionId,
+          recipientId,
+          providerMessageId: event.providerMessageId,
+          webhookStatus: event.status,
+          currentStatus: current.status,
+          effectiveStatus,
+          webhookErrorCode: event.errorCode ?? null,
+          webhookErrorMessage: event.errorMessage ?? null,
+        },
+        tx
+      );
+    }
+
+    return { updated: true, oldStatus: current.status, newStatus: effectiveStatus };
   });
-
-  if (!current) {
-    return { updated: false, oldStatus: '', newStatus: '' };
-  }
-
-  const currentStatus = current.status.toUpperCase();
-
-  // Check monotonic progression
-  if (!isValidStatusTransition(currentStatus, event.status)) {
-    // Ignore backward transition, but still return current status
-    return { updated: false, oldStatus: current.status, newStatus: current.status };
-  }
-
-  // Prepare update data
-  const updateData: Record<string, unknown> = {
-    status: event.status,
-  };
-
-  // Clear retry scheduling on any terminal webhook status
-  if (event.status === 'SENT' || event.status === 'DELIVERED' || event.status === 'READ') {
-    updateData.nextAttemptAt = null;
-    updateData.errorCode = null;
-    updateData.errorMessage = null;
-  } else if (event.status === 'FAILED') {
-    // Preserve webhook error information
-    updateData.webhookErrorCode = event.errorCode ?? null;
-    updateData.webhookErrorMessage = event.errorMessage ?? null;
-    updateData.nextAttemptAt = null;
-  }
-
-  // Add timestamps. An already-recorded delivery/read instant is never
-  // overwritten: duplicate or replayed webhooks (OpenWA retries) and stale
-  // out-of-order events must not rewrite the original observation. First wins.
-  if (event.status === 'DELIVERED' && !current.deliveredAt) {
-    updateData.deliveredAt = event.timestamp ?? new Date();
-  }
-  if (event.status === 'READ' && !current.readAt) {
-    updateData.readAt = event.timestamp ?? new Date();
-  }
-
-  // Enforce the status invariant against the timestamps that will be persisted.
-  // A READ event with no prior DELIVERED still yields READ, and the status can
-  // never end up weaker than the evidence already recorded.
-  //
-  // `event.status` (NOT the previous status) is passed in as the fallback: a
-  // terminal FAILED event never carries sentAt/deliveredAt/readAt, so
-  // resolveDeliveryStatus() falls through to this value. Passing the previous
-  // status here made FAILED a no-op — the error was captured but the status
-  // stayed at its old value (SENT/PENDING) and the execution never failed.
-  updateData.status = resolveDeliveryStatus({
-    status: event.status,
-    sentAt: current.sentAt ?? (event.status === 'SENT' || event.status === 'DELIVERED' || event.status === 'READ'
-      ? (event.timestamp ?? new Date())
-      : null),
-    deliveredAt: (updateData.deliveredAt as Date | undefined) ?? current.deliveredAt,
-    readAt: (updateData.readAt as Date | undefined) ?? current.readAt,
-  }).status;
-
-  await prisma.campaignExecutionRecipient.update({
-    where: { executionId_recipientId: { executionId, recipientId } },
-    data: updateData,
-  });
-
-  return { updated: true, oldStatus: current.status, newStatus: event.status };
 }
 
 /**
  * Recalculates execution status based on recipient states.
  * Returns the new execution status if changed, null otherwise.
  */
-export async function recalculateExecutionStatus(executionId: string): Promise<string | null> {
-  const recipients = await prisma.campaignExecutionRecipient.findMany({
+export async function recalculateExecutionStatus(
+  executionId: string,
+  client: PrismaClient = prisma
+): Promise<string | null> {
+  const recipients = await client.campaignExecutionRecipient.findMany({
     where: { executionId },
     select: { status: true },
   });
@@ -288,7 +370,7 @@ export async function recalculateExecutionStatus(executionId: string): Promise<s
     r.status === 'SENT' || r.status === 'DELIVERED' || r.status === 'READ' || r.status === 'FAILED'
   );
 
-  const execution = await prisma.campaignExecution.findUnique({
+  const execution = await client.campaignExecution.findUnique({
     where: { id: executionId },
     select: { status: true },
   });
@@ -303,7 +385,7 @@ export async function recalculateExecutionStatus(executionId: string): Promise<s
   // RUNNING first rather than leaving a sent execution stuck at PENDING.
   if (allTerminal && (currentExecStatus === 'PENDING' || currentExecStatus === 'RUNNING')) {
     if (currentExecStatus === 'PENDING') {
-      const promoted = await prisma.campaignExecution.update({
+      const promoted = await client.campaignExecution.update({
         where: { id: executionId },
         data: { status: 'RUNNING', startedAt: new Date() },
       });
@@ -312,7 +394,7 @@ export async function recalculateExecutionStatus(executionId: string): Promise<s
 
     if (anyFailed) {
       // Some failed - execution is FAILED
-      await prisma.campaignExecution.update({
+      await client.campaignExecution.update({
         where: { id: executionId },
         data: {
           status: 'FAILED',
@@ -323,7 +405,7 @@ export async function recalculateExecutionStatus(executionId: string): Promise<s
       return 'FAILED';
     } else {
       // All successful (SENT, DELIVERED, or READ) - execution is COMPLETED
-      await prisma.campaignExecution.update({
+      await client.campaignExecution.update({
         where: { id: executionId },
         data: {
           status: 'COMPLETED',
@@ -337,31 +419,148 @@ export async function recalculateExecutionStatus(executionId: string): Promise<s
   return null;
 }
 
+const UNMATCHED_WEBHOOK_ACTION = 'WEBHOOK_UNMATCHED_EVENT';
+
+/**
+ * Durably preserves a webhook event whose providerMessageId has no matching
+ * recipient row yet. The canonical case is a webhook arriving after the
+ * provider accepted the message but before the delivery settlement
+ * transaction commits providerMessageId: the event must not be discarded,
+ * and the recipient must not be guessed by phone number or timing.
+ * Reconciliation happens in reconcileUnmatchedWebhookEvents() once the
+ * providerMessageId exists. If the audit insert itself fails, the error
+ * propagates and the caller reports processing failure (HTTP 503), so the
+ * provider retries instead of the evidence being lost.
+ */
+async function persistUnmatchedWebhookEvent(
+  event: NormalizedWebhookEvent,
+  client: PrismaClient = prisma
+): Promise<void> {
+  await client.auditLog.create({
+    data: {
+      action: UNMATCHED_WEBHOOK_ACTION,
+      metadata: JSON.stringify({
+        providerMessageId: event.providerMessageId,
+        webhookStatus: event.status,
+        errorCode: event.errorCode ?? null,
+        errorMessage: event.errorMessage ?? null,
+        timestamp: event.timestamp ? event.timestamp.toISOString() : null,
+      }),
+    },
+  });
+}
+
+/**
+ * Replays stored unmatched webhook events whose providerMessageId now
+ * matches a recipient row. Each event is applied through the same
+ * transactional updateRecipientStatus() path as a live webhook (including
+ * contradictory-evidence auditing and claim retention), then the stored
+ * row is marked reconciled. Application is idempotent (first timestamps
+ * win), so a failure mid-replay is safely retried on the next sweep.
+ * Events that still cannot match are left stored — never discarded and
+ * never force-matched.
+ */
+export async function reconcileUnmatchedWebhookEvents(
+  providerMessageId?: string,
+  client: PrismaClient = prisma
+): Promise<number> {
+  const rows = await client.auditLog.findMany({
+    where: { action: UNMATCHED_WEBHOOK_ACTION },
+    orderBy: { createdAt: 'asc' },
+    take: 200,
+  });
+
+  let reconciled = 0;
+  for (const row of rows) {
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(row.metadata ?? '{}');
+    } catch {
+      continue;
+    }
+    const storedProviderMessageId = typeof parsed.providerMessageId === 'string' ? parsed.providerMessageId : null;
+    if (!storedProviderMessageId || parsed.reconciledWebhook === true) {
+      continue;
+    }
+    if (providerMessageId && storedProviderMessageId !== providerMessageId) {
+      continue;
+    }
+
+    const recipient = await findRecipientByProviderMessageId(storedProviderMessageId, client);
+    if (!recipient) {
+      continue;
+    }
+
+    const event = {
+      providerMessageId: storedProviderMessageId,
+      status: parsed.webhookStatus,
+      errorCode: typeof parsed.errorCode === 'string' ? parsed.errorCode : undefined,
+      errorMessage: typeof parsed.errorMessage === 'string' ? parsed.errorMessage : undefined,
+      timestamp: typeof parsed.timestamp === 'string' ? new Date(parsed.timestamp) : undefined,
+    } as NormalizedWebhookEvent;
+
+    await updateRecipientStatus(recipient.executionId, recipient.recipientId, event, client);
+    await recalculateExecutionStatus(recipient.executionId, client);
+    await recordAudit('WEBHOOK_UNMATCHED_EVENT_RECONCILED', undefined, {
+      providerMessageId: storedProviderMessageId,
+      webhookStatus: parsed.webhookStatus,
+      executionId: recipient.executionId,
+      recipientId: recipient.recipientId,
+      storedAuditId: row.id,
+    }, client);
+    await client.auditLog.update({
+      where: { id: row.id },
+      data: {
+        metadata: JSON.stringify({
+          ...parsed,
+          reconciledWebhook: true,
+          reconciledExecutionId: recipient.executionId,
+          reconciledRecipientId: recipient.recipientId,
+          reconciledAt: new Date().toISOString(),
+        }),
+      },
+    });
+    reconciled += 1;
+  }
+
+  return reconciled;
+}
+
 /**
  * Processes a batch of normalized webhook events.
  */
-export async function processWebhookEvents(events: NormalizedWebhookEvent[]): Promise<WebhookProcessResult[]> {
+export async function processWebhookEvents(
+  events: NormalizedWebhookEvent[],
+  client: PrismaClient = prisma
+): Promise<WebhookProcessResult[]> {
   const results: WebhookProcessResult[] = [];
 
   for (const event of events) {
     try {
-      const recipient = await findRecipientByProviderMessageId(event.providerMessageId);
+      const recipient = await findRecipientByProviderMessageId(event.providerMessageId, client);
 
       if (!recipient) {
-        // Unknown provider message ID - silently ignore (idempotent)
-        results.push({ success: true, error: 'Unknown provider message ID' });
+        // No recipient row carries this providerMessageId yet (e.g. the
+        // webhook beat the delivery settlement transaction). Preserve the
+        // evidence durably for reconciliation instead of discarding it;
+        // recipient identity is never guessed from phone/time. A storage
+        // failure throws into the catch below (reported failure, HTTP 503
+        // from the controller) so the provider retries.
+        await persistUnmatchedWebhookEvent(event, client);
+        results.push({ success: true, error: 'Unknown provider message ID - stored for reconciliation' });
         continue;
       }
 
       const updateResult = await updateRecipientStatus(
         recipient.executionId,
         recipient.recipientId,
-        event
+        event,
+        client
       );
 
       let executionStatusUpdated = false;
       if (updateResult.updated) {
-        const newExecStatus = await recalculateExecutionStatus(recipient.executionId);
+        const newExecStatus = await recalculateExecutionStatus(recipient.executionId, client);
         executionStatusUpdated = !!newExecStatus;
       }
 

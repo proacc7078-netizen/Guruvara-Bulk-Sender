@@ -16,7 +16,7 @@ const ADAPTER_PATH = path.join(REPO_ROOT, 'apps/server/src/services/whatsapp/Wha
 const TYPES_PATH = path.join(REPO_ROOT, 'apps/server/src/services/whatsapp/types.ts');
 const CONFIG_PATH = path.join(REPO_ROOT, 'apps/server/src/services/whatsapp/config.ts');
 const ERRORS_PATH = path.join(REPO_ROOT, 'apps/server/src/services/whatsapp/errors.ts');
-const PROVIDER_PATH = path.join(REPO_ROOT, 'apps/server/src/services/whatsapp/provider.ts');
+const PROVIDER_PATH = path.join(REPO_ROOT, 'apps/server/src/services/whatsapp/whatsappProvider.ts');
 const WHATSAPP_PROVIDER_PATH = path.join(REPO_ROOT, 'apps/server/src/services/whatsapp/whatsappProvider.ts');
 const UNCONFIGURED_PATH = path.join(REPO_ROOT, 'apps/server/src/services/whatsapp/UnconfiguredWhatsAppAdapter.ts');
 const OFFICIAL_PATH = path.join(REPO_ROOT, 'apps/server/src/services/whatsapp/OfficialWhatsAppAdapter.ts');
@@ -275,10 +275,10 @@ function regressionTests() {
   check('74. Default adapter is UnconfiguredWhatsAppAdapter', /new\s+UnconfiguredWhatsAppAdapter/.test(providerSource));
   check('75. whatsappProviderRegistry exported', /export\s+const\s+whatsappProviderRegistry/.test(adapterSource));
   check('76. Unconfigured adapter returns DISCONNECTED', /async\s+getStatus\(\)/.test(unconfiguredSource) && /return\s+'DISCONNECTED'/.test(unconfiguredSource));
-  check('77. connect() throws error', /async\s+connect\(\)/.test(unconfiguredSource) && /throw/.test(unconfiguredSource));
+  check('77. connect() is a safe no-op', /async\s+connect\(\)/.test(unconfiguredSource) && !/throw/.test(unconfiguredSource));
   check('78. disconnect() exists and is safe', /async\s+disconnect\(\)/.test(unconfiguredSource));
-  check('79. sendText() throws error', /async\s+sendText\(/.test(unconfiguredSource) && /throw/.test(unconfiguredSource));
-  check('80. sendMedia() throws error', /async\s+sendMedia\(/.test(unconfiguredSource) && /throw/.test(unconfiguredSource));
+  check('79. sendText() returns failed SendResult', /async\s+sendText\(/.test(unconfiguredSource) && /WHATSAPP_PROVIDER_NOT_CONFIGURED/.test(unconfiguredSource) && /success:\s*false/.test(unconfiguredSource));
+  check('80. sendMedia() returns failed SendResult', /async\s+sendMedia\(/.test(unconfiguredSource) && /WHATSAPP_PROVIDER_NOT_CONFIGURED/.test(unconfiguredSource) && /success:\s*false/.test(unconfiguredSource));
   check('81. getMessageStatus() exists', /async\s+getMessageStatus\(/.test(unconfiguredSource));
   
   // Exports

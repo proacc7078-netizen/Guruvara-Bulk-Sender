@@ -35,6 +35,15 @@ import {
 } from './backup.paths';
 import { checkManifestSafety, isSqliteBuffer, validateManifest } from './backup.validation';
 import {
+  beginRestore,
+  enterRestoringPhase,
+  latchBlockedRestore,
+  releaseRestore,
+  replayRestoreSpool,
+  RestoreInProgressError,
+  waitForDrain,
+} from './restoreGuard.service';
+import {
   BACKUP_ARCHIVE_EXTENSION,
   BACKUP_CHECKSUM_EXTENSION,
   BACKUP_DATABASE_DIR,
@@ -81,6 +90,9 @@ import {
  * Boundaries: this service does not touch the WhatsApp adapter, the delivery
  * worker, the campaign scheduler or the retry logic. During a restore it merely
  * asks the application (via an injected hook) to pause background writers.
+ * Phase 4.4 adds the centralized restore guard (restoreGuard.service.ts): the
+ * guard flip, writer drain and spool replay are sequenced here in
+ * restoreBackup, while HTTP admission is enforced by restoreGuardMiddleware.
  */
 
 /** Audit action names used by this subsystem (Phase 5.11 audit service). */
@@ -93,6 +105,19 @@ export const BACKUP_AUDIT_ACTIONS = {
   DELETED: 'BACKUP_DELETED',
   RETENTION_CLEANUP: 'BACKUP_RETENTION_CLEANUP',
 } as const;
+
+/**
+ * Phase 4.4 — how long a restore waits for admitted HTTP writers and
+ * in-flight provider requests to finish after the guard flips and background
+ * writers pause. Read at call time so operators (and tests) can tune it via
+ * RESTORE_DRAIN_TIMEOUT_MS without a restart of the module. Default 120s.
+ * On timeout the restore aborts BEFORE the journal/swap: the live database
+ * is left untouched and the guard is released.
+ */
+export function readRestoreDrainTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+  const value = Number(env.RESTORE_DRAIN_TIMEOUT_MS);
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : 120_000;
+}
 
 /**
  * Process-local lock. Only one backup/restore operation may run at a time.
@@ -429,6 +454,12 @@ export class BackupService {
    * Retention cleanup: keep the newest N backups, delete only backup artifacts
    * inside the backup directory, never delete a protected/running backup and
    * never touch files that the backup subsystem did not create.
+   * 
+   * Safety guarantees:
+   * - Always keeps at least the newest valid backup (enforced by keepCount >= 1)
+   * - Never deletes the currently running backup/restore operation
+   * - Never deletes PRE_RESTORE safety backups (required for rollback)
+   * - Never deletes protected IDs passed by caller
    */
   async runRetention(options: {
     keepCount?: number;
@@ -455,6 +486,15 @@ export class BackupService {
 
     const runningBackupId = this.lock.state().backupId;
     if (runningBackupId) protectedIds.push(runningBackupId);
+
+    // Protect PRE_RESTORE backups - they are safety backups created before restore
+    // and are required for rollback if the restore fails.
+    for (const summary of summaries) {
+      if (summary.kind === 'PRE_RESTORE') {
+        protectedIds.push(summary.backupId);
+      }
+    }
+
     const protectedSet = new Set(protectedIds);
 
     const keepIds = new Set(summaries.slice(0, keepCount).map((summary) => summary.backupId));
@@ -544,7 +584,7 @@ export class BackupService {
       fs.writeFileSync(path.join(stagingDir, BACKUP_MANIFEST_ENTRY), JSON.stringify(manifest, null, 2), 'utf8');
 
       const entries = [BACKUP_MANIFEST_ENTRY, BACKUP_DATABASE_DIR];
-      if (includeMedia) entries.push(BACKUP_MEDIA_DIR);
+      if (includeMedia && media.files.length > 0) entries.push(BACKUP_MEDIA_DIR);
 
       const stagedArchivePath = path.join(stagingDir, archiveFileName);
       const archive = await createArchive({ cwd: stagingDir, archivePath: stagedArchivePath, entries });
@@ -852,10 +892,16 @@ export class BackupService {
    *  1. verify the backup (checksums, manifest, archive paths, payloads)
    *  2. extract into a temporary directory (every entry validated)
    *  3. create a fresh PRE_RESTORE safety backup of the CURRENT database + media
-   *  4. copy media back in place (existing files are overwritten from a journal
+   *  4. Phase 4.4: flip the restore guard (new writers refused 503), pause the
+   *     background worker/scheduler, and drain admitted HTTP writers plus
+   *     in-flight provider requests (RESTORE_DRAIN_TIMEOUT_MS, default 120s;
+   *     on timeout abort before anything is journaled or swapped)
+   *  5. copy media back in place (existing files are overwritten from a journal
    *     copy; media files that are not part of the backup are never deleted)
-   *  5. replace the SQLite database last (atomic rename, verified by checksum)
-   *  6. drop the restore journal on success, roll everything back on failure
+   *  6. replace the SQLite database last (atomic rename, verified by checksum)
+   *  7. drop the restore journal on success, roll everything back on failure;
+   *     a failure that leaves a pending marker latches the restore guard
+   *     BLOCKED (no release, no writer resume) pending manual recovery
    *
    * A marker file stays behind only when a rollback could not be completed, so a
    * half-restored state is always detectable (surfaced by GET /api/settings).
@@ -933,19 +979,79 @@ export class BackupService {
       });
       safetyBackupId = safetySummary.backupId;
 
-      return await this.applyRestore({
-        id,
-        manifest,
-        extractedDatabase,
-        extractedMediaRoot,
-        databaseFile,
-        backupDirectory: directory,
-        safetyBackupId,
-        restoreId,
-        startedAt,
-        options,
-      });
+      // Phase 4.4 — flip the restore guard BEFORE pausing/draining so no new
+      // writer can be admitted onto the database that is about to be swapped.
+      // The initiating HTTP request is exempt from writer tracking, so the
+      // drain waits only for writers admitted before the flip plus in-flight
+      // provider requests. On drain timeout nothing has been journaled or
+      // swapped yet: the restore aborts with the live database untouched.
+      beginRestore(restoreId);
+      let resume: (() => Promise<void>) | null = null;
+      try {
+        if (this.pauseWriters) {
+          resume = await this.pauseWriters();
+        }
+        await waitForDrain({ timeoutMs: readRestoreDrainTimeoutMs() });
+        enterRestoringPhase(restoreId);
+
+        const result = await this.applyRestore({
+          id,
+          manifest,
+          extractedDatabase,
+          extractedMediaRoot,
+          databaseFile,
+          backupDirectory: directory,
+          safetyBackupId,
+          restoreId,
+          startedAt,
+          options,
+          resumeAlreadyPaused: true,
+        });
+
+        releaseRestore(restoreId);
+        if (resume) {
+          try {
+            await resume();
+          } catch (error) {
+            console.error('Failed to resume background writers after restore:', describeError(error));
+          }
+        }
+        try {
+          await replayRestoreSpool();
+        } catch (error) {
+          console.error('Failed to replay spooled webhooks after restore:', describeError(error));
+        }
+        return result;
+      } catch (error) {
+        if (this.readPendingRestore()) {
+          // Journal + marker survived: the rollback did not fully complete,
+          // so the database cannot be trusted. Latch the guard BLOCKED and
+          // deliberately do NOT release it or resume writers — manual
+          // filesystem recovery (verify the DB, remove the marker, restart)
+          // is required. There is intentionally no finally-release here.
+          latchBlockedRestore(restoreId);
+          console.error(
+            `Restore ${restoreId} left a pending-restore marker; restore guard latched BLOCKED pending manual recovery`,
+          );
+        } else {
+          releaseRestore(restoreId);
+          if (resume) {
+            try {
+              await resume();
+            } catch (resumeError) {
+              console.error('Failed to resume background writers after failed restore:', describeError(resumeError));
+            }
+          }
+          try {
+            await replayRestoreSpool();
+          } catch (replayError) {
+            console.error('Failed to replay spooled webhooks after failed restore:', describeError(replayError));
+          }
+        }
+        throw error;
+      }
     } catch (error) {
+      if (error instanceof RestoreInProgressError) throw error;
       const code = isBackupError(error) ? error.code : 'RESTORE_FAILED';
       this.audit(BACKUP_AUDIT_ACTIONS.RESTORE_FAILED, options.audit, {
         backupId: id,
@@ -982,6 +1088,13 @@ export class BackupService {
     restoreId: string;
     startedAt: number;
     options: RestoreBackupOptions;
+    /**
+     * Phase 4.4: the orchestrating restoreBackup already flipped the guard,
+     * paused writers and drained them, and owns release/resume. When true,
+     * applyRestore must not pause again (its finally-resume would restart
+     * writers while the guard is still latched).
+     */
+    resumeAlreadyPaused?: boolean;
   }): Promise<BackupRestoreResult> {
     const { id, manifest, options } = input;
     let stage = 'journal';
@@ -1025,7 +1138,7 @@ export class BackupService {
       // Database last: this is the commit point of the restore.
       stage = 'database';
       await this.snapshotDatabase(path.join(journalDir, 'database.sqlite.original'));
-      if (this.pauseWriters) {
+      if (!input.resumeAlreadyPaused && this.pauseWriters) {
         resume = await this.pauseWriters();
       }
 
@@ -1118,6 +1231,22 @@ export class BackupService {
         copiedMedia,
         addedMedia,
       });
+
+      // Phase 4.4 — successful rollback must clean up the pending-restore
+      // marker/journal so the guard can be released and workers resume.
+      // Verification failure or rollback failure keeps the marker and the
+      // guard stays BLOCKED (handled by restoreBackup's catch via readPendingRestore).
+      if (rollback.databaseRestored && rollback.errors.length === 0 && journalDir) {
+        try {
+          // Final verification that the restored database is queryable.
+          await prisma.$queryRawUnsafe('SELECT 1 AS ok');
+          removeDirectoryQuietly(journalDir);
+          journalDir = null;
+        } catch (verifyError) {
+          rollback.errors.push(`post-rollback verification: ${describeError(verifyError)}`);
+        }
+      }
+
       const code = isBackupError(error) ? error.code : 'RESTORE_FAILED';
 
       this.audit(BACKUP_AUDIT_ACTIONS.RESTORE_FAILED, options.audit, {
@@ -1269,10 +1398,10 @@ export class BackupService {
               }
             }
           }
-          databaseRestored = fs.existsSync(context.databaseFile);
-          if (databaseRestored) {
+          if (fs.existsSync(context.databaseFile)) {
             await prisma.$connect().catch(() => undefined);
             await prisma.$queryRawUnsafe('SELECT 1 AS ok');
+            databaseRestored = true;
           }
         } else {
           errors.push('database: the pre-restore snapshot is unavailable');
