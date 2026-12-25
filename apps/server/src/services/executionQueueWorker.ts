@@ -181,10 +181,13 @@ export class ExecutionQueueWorker {
             { nextAttemptAt: { lte: now } },
           ],
           execution: {
-            // Only executions in RUNNING are processed. PAUSED executions are
-            // never resumed automatically — they require an explicit admin
-            // resume action, even if the WhatsApp session is healthy.
-            status: 'RUNNING',
+            // RUNNING parents are dispatched normally. PENDING parents whose
+            // scheduledAt is due are promoted to RUNNING by
+            // ensureExecutionRunning below, which is the production path for
+            // fresh scheduler/manual/rerun snapshots. PAUSED/STOPPED/CANCELLED/
+            // COMPLETED/FAILED stay excluded; future-scheduled PENDING rows are
+            // excluded by scheduledAt <= now.
+            status: { in: ['RUNNING', 'PENDING'] },
             scheduledAt: { lte: now },
           },
         },
@@ -230,6 +233,17 @@ export class ExecutionQueueWorker {
         // remain PENDING for operator action.
         const batchExecution = recipients[0]?.execution;
         if (batchExecution && isExecutionDeadlinePassed(batchExecution, now)) {
+          result.skipped += recipients.length;
+          continue;
+        }
+
+        // Promote a freshly created PENDING execution to RUNNING exactly once,
+        // through the shared status-scoped transition. The atomic recipient
+        // claim below still prevents a second worker from dispatching the same
+        // batch; if this execution is not RUNNING/PENDING (race, pause, cancel,
+        // terminal state) the whole batch is skipped rather than sent.
+        const batchStatus = batchExecution?.status as ExecutionStatus | undefined;
+        if (!(await this.ensureExecutionRunning(executionId, batchStatus))) {
           result.skipped += recipients.length;
           continue;
         }
