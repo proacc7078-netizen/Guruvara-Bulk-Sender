@@ -90,6 +90,19 @@ interface SchedulePayload {
   timezone: string;
 }
 
+interface EtaProjection {
+  available: boolean;
+  reason?: string;
+  totalRecipients?: number;
+  historicalExecutionsUsed?: number;
+  ratePerMinute?: number;
+  projectedDurationMinutes?: number;
+  projectedCompletionAt?: string | null;
+  deadlineAt?: string | null;
+  withinDeadline?: boolean | null;
+  minutesToDeadline?: number | null;
+}
+
 // Only used when the runtime cannot enumerate timezone identifiers.
 const FALLBACK_TIMEZONES = [
   'UTC',
@@ -325,6 +338,11 @@ export default function CampaignEditor({ mode }: CampaignEditorProps) {
   const [editTimezone, setEditTimezone] = useState(browserTimezone());
   const [showCancelConfirm, setShowCancelConfirm] = useState(false);
 
+  // Phase 5 — pre-scheduling ETA projection state
+  const [projection, setProjection] = useState<EtaProjection | null>(null);
+  const [projectionLoading, setProjectionLoading] = useState(false);
+  const [projectionError, setProjectionError] = useState('');
+
   // The Message CMS stays the source of truth for messages: this page only selects one.
   useEffect(() => {
     let cancelled = false;
@@ -500,6 +518,53 @@ export default function CampaignEditor({ mode }: CampaignEditorProps) {
       cancelled = true;
     };
   }, [mode, campaignId]);
+
+  // Phase 5 — pre-scheduling ETA projection. Recomputed whenever the planned
+  // start time, timezone, or recipient count changes. Distinct from the live
+  // ETA computed after execution starts.
+  useEffect(() => {
+    if (!campaignId || status !== 'READY') {
+      setProjection(null);
+      setProjectionError('');
+      return;
+    }
+    const [datePart, timePart] = editScheduledAt.split('T');
+    if (!datePart || !timePart) {
+      setProjection(null);
+      setProjectionError('');
+      return;
+    }
+    let cancelled = false;
+    const fetchProjection = async () => {
+      setProjectionLoading(true);
+      setProjectionError('');
+      try {
+        const response = await axios.get<{ success: boolean; data: EtaProjection }>(
+          `/api/campaigns/${campaignId}/schedule/projection`,
+          { params: { scheduledAt: editScheduledAt, timezone: editTimezone } }
+        );
+        if (cancelled) return;
+        if (response.data.success) {
+          setProjection(response.data.data);
+          setProjectionError('');
+        } else {
+          setProjection(null);
+          setProjectionError('Unable to compute completion projection.');
+        }
+      } catch {
+        if (!cancelled) {
+          setProjection(null);
+          setProjectionError('Unable to compute completion projection.');
+        }
+      } finally {
+        if (!cancelled) setProjectionLoading(false);
+      }
+    };
+    fetchProjection();
+    return () => {
+      cancelled = true;
+    };
+  }, [campaignId, status, editScheduledAt, editTimezone, selectedIds.length]);
 
   // Phase 4.5 — load execution status
   useEffect(() => {
@@ -1623,6 +1688,64 @@ export default function CampaignEditor({ mode }: CampaignEditorProps) {
                       </button>
                     </div>
                     {scheduleFormError && <p className="text-[13px] font-medium text-destructive">{scheduleFormError}</p>}
+
+                    {/* Phase 5 — pre-scheduling ETA projection (planning only). */}
+                    {projectionLoading ? (
+                      <p className="mt-2 text-[13px] text-muted-foreground">Computing completion projection...</p>
+                    ) : projectionError ? (
+                      <p className="mt-2 text-[13px] font-medium text-muted-foreground">{projectionError}</p>
+                    ) : projection && projection.available ? (
+                      <div className="mt-3 app-card p-3 rounded-lg border border-info/40 bg-info/10">
+                        <h3 className="text-[12px] font-semibold uppercase tracking-wider text-info mb-2">Projected Completion (estimate)</h3>
+                        <dl className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-sm">
+                          <div className="col-span-full sm:col-span-2">
+                            <dt className="text-[11px] text-muted-foreground">Planned recipients</dt>
+                            <dd className="text-[13px] font-semibold text-foreground">{projection.totalRecipients}</dd>
+                          </div>
+                          <div className="col-span-full sm:col-span-2">
+                            <dt className="text-[11px] text-muted-foreground">Historical throughput</dt>
+                            <dd className="text-[13px] font-semibold text-foreground">
+                              {projection.ratePerMinute?.toFixed(1)} msgs/min ({projection.historicalExecutionsUsed} execution{projection.historicalExecutionsUsed === 1 ? '' : 's'})
+                            </dd>
+                          </div>
+                          <div className="col-span-full sm:col-span-2">
+                            <dt className="text-[11px] text-muted-foreground">Projected duration</dt>
+                            <dd className="text-[13px] font-semibold text-foreground">{projection.projectedDurationMinutes} min</dd>
+                          </div>
+                          <div className="col-span-full sm:col-span-2">
+                            <dt className="text-[11px] text-muted-foreground">Projected completion (IST)</dt>
+                            <dd className="text-[13px] font-semibold text-foreground">
+                              {projection.projectedCompletionAt ? new Date(projection.projectedCompletionAt).toLocaleString(undefined, { timeZone: editTimezone, month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—'}
+                            </dd>
+                          </div>
+                          <div className="col-span-full sm:col-span-2">
+                            <dt className="text-[11px] text-muted-foreground">IST deadline</dt>
+                            <dd className="text-[13px] font-semibold text-foreground">
+                              {projection.deadlineAt ? new Date(projection.deadlineAt).toLocaleString(undefined, { timeZone: editTimezone, month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—'}
+                            </dd>
+                          </div>
+                          <div className="col-span-full sm:col-span-2">
+                            <dt className="text-[11px] text-muted-foreground">Within deadline</dt>
+                            <dd className={`text-[13px] font-semibold ${projection.withinDeadline === true ? 'text-success' : 'text-destructive'}`}>
+                              {projection.withinDeadline === true ? 'Yes' : 'No'}
+                            </dd>
+                          </div>
+                        </dl>
+                        {projection.withinDeadline === false && (
+                          <p className="mt-2 text-[13px] font-medium text-destructive">
+                            Warning: projected completion falls after the same-day IST deadline (23:59 IST). Recipients not sent by the deadline will not be claimed; no automatic next-day carryover.
+                          </p>
+                        )}
+                        <p className="mt-2 text-[12px] text-muted-foreground">
+                          Estimate is approximate and based on historical provider-accepted throughput. Actual completion may vary.
+                        </p>
+                      </div>
+                    ) : projection && !projection.available ? (
+                      <div className="mt-3 app-card p-3 rounded-lg border border-border bg-muted">
+                        <h3 className="text-[12px] font-semibold uppercase tracking-wider text-muted-foreground mb-2">Projected Completion</h3>
+                        <p className="text-[13px] text-muted-foreground">{projection.reason}</p>
+                      </div>
+                    ) : null}
                   </div>
                 ) : status === 'READY' && schedule && schedule.status === 'SCHEDULED' ? (
                   <div className="mt-3 space-y-2">

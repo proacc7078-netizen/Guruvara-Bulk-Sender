@@ -1,8 +1,23 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import axios from 'axios';
 import { Sidebar } from '../components/Sidebar';
-import { AlertCircle, ArrowRight, CalendarClock, CheckCircle, Clock3, Eye, FileSpreadsheet, Megaphone, Plus, RefreshCw, Send, TriangleAlert, UserCheck, Users, XCircle } from 'lucide-react';
+import {
+  AlertCircle,
+  ArrowRight,
+  CalendarClock,
+  CheckCircle,
+  Clock3,
+  Eye,
+  FileSpreadsheet,
+  Megaphone,
+  Plus,
+  RefreshCw,
+  Send,
+  TriangleAlert,
+  Users,
+  XCircle,
+} from 'lucide-react';
 
 interface NextScheduledCampaign {
   scheduleId: string;
@@ -69,6 +84,20 @@ interface ExpiredSchedule {
   operatorActionRequired: boolean;
 }
 
+/** Pre-scheduling ETA projection returned by GET /api/campaigns/:id/schedule/projection */
+interface ScheduleProjection {
+  available: boolean;
+  reason?: string;
+  totalRecipients?: number;
+  historicalExecutionsUsed?: number;
+  ratePerMinute?: number;
+  projectedDurationMinutes?: number;
+  projectedCompletionAt?: string | null;
+  deadlineAt?: string | null;
+  withinDeadline?: boolean | null;
+  minutesToDeadline?: number | null;
+}
+
 interface DashboardData {
   generatedAt: string;
   provider: {
@@ -101,6 +130,41 @@ function formatDateTime(iso: string, timezone?: string): string {
   }
 }
 
+function formatISTDateTime(iso: string | null | undefined): string {
+  if (!iso) return 'Unavailable';
+  const date = new Date(iso);
+  if (!Number.isFinite(date.getTime())) return 'Unavailable';
+  try {
+    return new Intl.DateTimeFormat('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: true,
+    }).format(date) + ' IST';
+  } catch {
+    return 'Unavailable';
+  }
+}
+
+function formatTimeOnly(iso: string): string {
+  const date = new Date(iso);
+  if (!Number.isFinite(date.getTime())) return 'Unavailable';
+  try {
+    return new Intl.DateTimeFormat('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      hour: 'numeric',
+      minute: '2-digit',
+      hour12: true,
+    }).format(date);
+  } catch {
+    return 'Unavailable';
+  }
+}
+
 function statusBadgeClass(status: string): string {
   switch (status) {
     case 'READ':
@@ -113,6 +177,31 @@ function statusBadgeClass(status: string): string {
       return 'border-destructive/40 bg-destructive/10 text-destructive';
     default:
       return 'border-border bg-muted text-muted-foreground';
+  }
+}
+
+function statusTileTone(label: string): string {
+  switch (label) {
+    case 'Pending':
+      return 'text-warning';
+    case 'Processing':
+      return 'text-info';
+    case 'Provider Accepted':
+      return 'text-info';
+    case 'Delivered':
+      return 'text-success';
+    case 'Read':
+      return 'text-success';
+    case 'Failed':
+      return 'text-destructive';
+    case 'Uncertain':
+      return 'text-warning';
+    case 'Ambiguous':
+      return 'text-warning';
+    case 'Expired':
+      return 'text-muted-foreground';
+    default:
+      return 'text-foreground';
   }
 }
 
@@ -145,6 +234,26 @@ function MetricCard({
   );
 }
 
+function PrimaryStatusTile({
+  label,
+  value,
+  sub,
+  tone,
+}: {
+  label: string;
+  value: number;
+  sub: string;
+  tone: string;
+}) {
+  return (
+    <div className="rounded-lg border border-border bg-card p-3">
+      <p className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">{label}</p>
+      <p className={`mt-1 text-xl font-bold tabular-nums ${tone}`}>{value.toLocaleString('en-US')}</p>
+      <p className="mt-1 text-[11px] font-normal text-muted-foreground">{sub}</p>
+    </div>
+  );
+}
+
 export default function Dashboard() {
   const navigate = useNavigate();
   const [loading, setLoading] = useState(true);
@@ -152,7 +261,30 @@ export default function Dashboard() {
   const [error, setError] = useState('');
   const [data, setData] = useState<DashboardData | null>(null);
 
+  // Pre-scheduling Projected ETA for the upcoming scheduled campaign.
+  const [projection, setProjection] = useState<ScheduleProjection | null>(null);
+  const [projectionLoading, setProjectionLoading] = useState(false);
+  const [projectionError, setProjectionError] = useState('');
+
+  const projectionKeyRef = useRef<string | null>(null);
+  const projectionAbortRef = useRef<AbortController | null>(null);
+
+  const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const pollingRef = useRef(false);
+  const activeWorkRef = useRef(false);
+
+  // Primitive projection identity: dashboard polling may replace the campaign
+  // object without changing the scheduled campaign itself.
+  const projectionCampaignId = data?.nextScheduledCampaign?.campaignId ?? null;
+  const projectionScheduledAt = data?.nextScheduledCampaign?.scheduledAt ?? null;
+  const projectionTimezone = data?.nextScheduledCampaign?.timezone ?? null;
+  const projectionKey = projectionCampaignId && projectionScheduledAt && projectionTimezone
+    ? JSON.stringify([projectionCampaignId, projectionScheduledAt, projectionTimezone])
+    : null;
+
   const load = useCallback(async (isRefresh = false) => {
+    if (pollingRef.current) return;
+    pollingRef.current = true;
     if (isRefresh) setRefreshing(true);
     try {
       const response = await axios.get<{ success: boolean; data: DashboardData }>('/api/dashboard');
@@ -171,12 +303,123 @@ export default function Dashboard() {
     } finally {
       setLoading(false);
       setRefreshing(false);
+      pollingRef.current = false;
     }
   }, [navigate]);
+
+  const fetchProjection = useCallback(async (key: string, campaignId: string, scheduledAt: string, timezone: string, signal?: AbortSignal) => {
+    // Only proceed if this request is still the current one.
+    if (projectionKeyRef.current !== key) return;
+
+    setProjectionLoading(true);
+    setProjectionError('');
+
+    try {
+      const res = await axios.get<{ success: boolean; data: ScheduleProjection }>(
+        `/api/campaigns/${campaignId}/schedule/projection`,
+        { params: { scheduledAt, timezone }, signal }
+      );
+
+      // Guard against a stale response overwriting a newer request's result.
+      if (projectionKeyRef.current !== key) return;
+
+      if (res.data.success) {
+        setProjection(res.data.data);
+      } else {
+        setProjectionError('Failed to load projected ETA.');
+      }
+    } catch (err) {
+      // Abort is expected when the scheduled campaign changes or the page unmounts.
+      if (signal?.aborted || (axios.isAxiosError(err) && err.code === 'ERR_CANCELED')) return;
+      if (axios.isAxiosError(err) && err.response?.status === 404) {
+        setProjectionError('Campaign not found.');
+      } else {
+        setProjectionError('Unable to load projected ETA.');
+      }
+    } finally {
+      // Only clear loading if this request is still current.
+      if (projectionKeyRef.current === key) {
+        setProjectionLoading(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!projectionKey || !projectionCampaignId || !projectionScheduledAt || !projectionTimezone) {
+      projectionKeyRef.current = null;
+      setProjection(null);
+      setProjectionError('');
+      setProjectionLoading(false);
+      return;
+    }
+
+    // Same primitive key means the scheduled dispatch is unchanged. Do not
+    // cancel or restart its request just because dashboard data was refreshed.
+    if (projectionKeyRef.current === projectionKey) return;
+
+    const controller = new AbortController();
+    projectionAbortRef.current = controller;
+    projectionKeyRef.current = projectionKey;
+    setProjection(null);
+    setProjectionError('');
+    setProjectionLoading(true);
+
+    void fetchProjection(
+      projectionKey,
+      projectionCampaignId,
+      projectionScheduledAt,
+      projectionTimezone,
+      controller.signal,
+    );
+
+    return () => {
+      // This cleanup owns only this effect's controller. It cannot abort a
+      // newer request created by a later effect instance.
+      controller.abort();
+      if (projectionAbortRef.current === controller) {
+        projectionAbortRef.current = null;
+      }
+    };
+  }, [
+    projectionKey,
+    projectionCampaignId,
+    projectionScheduledAt,
+    projectionTimezone,
+    fetchProjection,
+  ]);
 
   useEffect(() => {
     load();
   }, [load]);
+
+  const hasActiveWork = executionProgressSomeActiveWork(data);
+
+  useEffect(() => {
+    if (hasActiveWork === activeWorkRef.current) return;
+    activeWorkRef.current = hasActiveWork;
+
+    if (timerRef.current) {
+      clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
+
+    if (hasActiveWork) {
+      timerRef.current = setInterval(() => {
+        // load() exclusively owns the overlap lock for both manual and
+        // automatic refreshes.
+        void load(true);
+      }, 30_000);
+    }
+  }, [hasActiveWork, load]);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) {
+        clearInterval(timerRef.current);
+        timerRef.current = null;
+      }
+    };
+  }, []);
 
   if (loading) {
     return <div className="flex h-screen items-center justify-center">Loading...</div>;
@@ -205,28 +448,136 @@ export default function Dashboard() {
   const providerHealth = data?.provider;
   const providerBlocked = Boolean(providerHealth?.blocked?.blocked);
   const providerUnavailable = providerHealth?.connection?.status === 'UNAVAILABLE';
-  const providerWarning = providerBlocked || providerHealth?.providerAuthFailed === true || providerUnavailable;
+  const providerConnectionStatus = providerHealth?.connection?.status;
+  const providerHealthyConnection = providerConnectionStatus === 'CONNECTED';
+  const providerAuthFailed = providerHealth?.providerAuthFailed === true;
+  const providerAuthValid = providerHealth?.providerAuthFailed === false;
+  const providerAuthUnknown = providerHealth != null && typeof providerHealth.providerAuthFailed !== 'boolean';
+  const providerSendingAvailable = providerHealthyConnection && providerAuthValid && !providerBlocked;
+  const providerWarning = !providerHealthyConnection || !providerAuthValid || providerBlocked || providerUnavailable;
 
   const formatCount = (value: number | null | undefined) =>
     (Number.isFinite(value) ? Number(value) : 0).toLocaleString('en-US');
 
+  // --- Primary execution selection ---
+  // Approved priority (from the redesign spec):
+  //   1. Unfinished execution with in-flight recipient work first,
+  //   2. Other unfinished executions,
+  //   3. Terminal executions are excluded from primary selection.
+  //
+  // API limitation: GET /api/dashboard does not expose CampaignExecution.status
+  // (RUNNING / PAUSED / PENDING), startedAt, or scheduledAt for individual
+  // executions. Without those fields the frontend cannot reliably distinguish
+  // RUNNING from PAUSED, nor determine each execution's IST calendar day and
+  // therefore its deadline. Estimated completion is NOT treated as an IST
+  // deadline — it is only used as a tie-breaker for display ordering.
+  const unfinishedExecutions = executionProgress.filter(
+    (e) => e.completionEstimate.text !== 'Complete' && e.completionEstimate.text !== 'Completed with failures',
+  );
+  const primaryExecution =
+    unfinishedExecutions.length > 0
+      ? unfinishedExecutions.sort((a, b) => {
+          const aInFlight = a.currentlyProcessing > 0 ? 0 : 1;
+          const bInFlight = b.currentlyProcessing > 0 ? 0 : 1;
+          if (aInFlight !== bInFlight) return aInFlight - bInFlight;
+          const aTime = a.completionEstimate.estimatedAt
+            ? new Date(a.completionEstimate.estimatedAt).getTime()
+            : Infinity;
+          const bTime = b.completionEstimate.estimatedAt
+            ? new Date(b.completionEstimate.estimatedAt).getTime()
+            : Infinity;
+          return aTime - bTime;
+        })[0]
+      : null;
+  const otherExecutions = executionProgress.filter(
+    (e) => primaryExecution && e.executionId !== primaryExecution.executionId,
+  );
+
+  // --- Primary execution deadline state ---
+  // API limitation: execution date (startedAt / scheduledAt) is not exposed by
+  // GET /api/dashboard, so the execution's IST calendar day — and therefore its
+  // same-day 23:59:59.999 IST deadline — cannot be established. Deadline status
+  // is reported as unavailable rather than applying today's deadline to an
+  // execution that may belong to another IST day.
+  let deadlineState = 'Deadline unavailable — execution date not exposed by API';
+  let etaDisplay = '—';
+  let etaRemaining = '';
+  let progressPct = 0;
+  let sentOrRead = 0;
+
+  if (primaryExecution) {
+    const progress = Math.min(100, Math.max(0, primaryExecution.progressPercent));
+    progressPct = progress;
+    const deliveredCount =
+      primaryExecution.providerAcceptedSends +
+      primaryExecution.deliveredRecipients +
+      primaryExecution.readRecipients;
+    sentOrRead = deliveredCount;
+
+    const estimate = primaryExecution.completionEstimate;
+    const isComplete = estimate.text === 'Complete';
+    const isCompletedWithFailures = estimate.text === 'Completed with failures';
+    const isUnresolved = estimate.text?.startsWith('Unresolved');
+    const isUnavailable = estimate.text?.startsWith('Estimate unavailable');
+    const isEstimate = Boolean(estimate.isEstimate) && Number.isFinite(estimate.minutesRemaining);
+
+    if (isComplete) {
+      etaDisplay = 'Complete';
+      etaRemaining = '';
+    } else if (isCompletedWithFailures) {
+      etaDisplay = 'Completed with failures';
+      etaRemaining = '';
+    } else if (isUnresolved) {
+      etaDisplay = 'Unresolved';
+      etaRemaining = 'operator attention required';
+    } else if (isUnavailable) {
+      etaDisplay = 'Estimate unavailable';
+      etaRemaining = 'no provider-accepted sends in window';
+    } else if (isEstimate && estimate.estimatedAt) {
+      const etaTime = formatTimeOnly(estimate.estimatedAt);
+      etaDisplay = etaTime === 'Unavailable' ? etaTime : `${etaTime} IST`;
+      etaRemaining = `(${estimate.minutesRemaining} min remaining)`;
+    } else {
+      etaDisplay = estimate.text || '—';
+      etaRemaining = '';
+    }
+  }
+
+  // --- Attention items ---
   const attentionItems: {
     title: string;
     detail: string;
+    icon: React.ReactNode;
+    tone: 'expired' | 'unresolved' | 'failed' | 'warn';
     action?: { label: string; to: string };
   }[] = [];
+
+  if (expiredSchedules.length > 0) {
+    attentionItems.push({
+      title: 'Expired scheduled campaign',
+      detail: `${expiredSchedules.length} scheduled campaign${expiredSchedules.length === 1 ? '' : 's'} passed the same-day IST deadline. Recipients were not claimed; no automatic next-day carryover.`,
+      icon: <Clock3 className="h-4 w-4" aria-hidden="true" />,
+      tone: 'expired',
+    });
+  }
+
+  const unresolvedCount = deliveryFunnel.uncertain + deliveryFunnel.ambiguous;
+  if (unresolvedCount > 0) {
+    attentionItems.push({
+      title: 'Unresolved recipients',
+      detail: `${deliveryFunnel.uncertain} UNCERTAIN and ${deliveryFunnel.ambiguous} AMBIGUOUS need operator reconciliation before any resend.`,
+      icon: <TriangleAlert className="h-4 w-4 text-warning" aria-hidden="true" />,
+      tone: 'unresolved',
+    });
+  }
+
   if (failedToday > 0) {
     attentionItems.push({
       title: `${failedToday} delivery ${failedToday === 1 ? 'failure' : 'failures'} today`,
       detail: 'Review the failed rows in History before retrying the campaign.',
+      icon: <XCircle className="h-4 w-4 text-destructive" aria-hidden="true" />,
+      tone: 'failed',
       action: { label: 'Open History', to: '/history' },
-    });
-  }
-  if (!hasRecipients) {
-    attentionItems.push({
-      title: 'No recipients yet',
-      detail: 'Import recipients or add the first contact to start messaging.',
-      action: { label: 'Go to Recipients', to: '/recipients' },
     });
   }
 
@@ -236,6 +587,7 @@ export default function Dashboard() {
           title: data.nextScheduledCampaign.campaignName,
           meta: `${formatDateTime(data.nextScheduledCampaign.scheduledAt, data.nextScheduledCampaign.timezone)} · ${data.nextScheduledCampaign.timezone}`,
           status: data.nextScheduledCampaign.campaignStatus,
+          scheduledAt: data.nextScheduledCampaign.scheduledAt,
         },
       ]
     : [];
@@ -245,10 +597,11 @@ export default function Dashboard() {
       <Sidebar />
       <main className="app-main">
         <div className="mx-auto w-full max-w-[1440px] space-y-6 px-4 py-6 sm:px-6 lg:px-8">
+          {/* Header */}
           <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
             <div>
               <h1 className="page-title">Dashboard</h1>
-              <p className="page-subtitle">Overview of your messaging activity and campaign operations.</p>
+              <p className="page-subtitle">Operations overview for recipients, messages, campaigns and delivery.</p>
               {data && (
                 <p className="meta-text mt-1">Updated {formatDateTime(data.generatedAt)}</p>
               )}
@@ -279,6 +632,7 @@ export default function Dashboard() {
             </div>
           )}
 
+          {/* Section B: Overview KPIs */}
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-5">
             <MetricCard
               icon={<Users className="h-5 w-5" aria-hidden="true" />}
@@ -287,20 +641,19 @@ export default function Dashboard() {
               hint={hasRecipients ? `${activeRecipients.toLocaleString('en-US')} active` : 'No recipients yet'}
             />
             <MetricCard
-              icon={<UserCheck className="h-5 w-5" aria-hidden="true" />}
-              label="Active Recipients"
-              value={activeRecipients.toLocaleString('en-US')}
-              hint={hasRecipients && totalRecipients > 0 ? `${Math.round((activeRecipients / totalRecipients) * 100)}% reachable` : 'Import or add contacts'}
-              hintTone="font-semibold text-primary"
+              icon={<CalendarClock className="h-5 w-5" aria-hidden="true" />}
+              label="In Flight"
+              value={deliveryFunnel.inFlight.toLocaleString('en-US')}
+              hint="currently processing"
+            />
+            <MetricCard
+              icon={<Send className="h-5 w-5" aria-hidden="true" />}
+              label="Provider Accepted"
+              value={deliveryFunnel.providerAccepted.toLocaleString('en-US')}
+              hint="provider accepted (today)"
             />
             <MetricCard
               icon={<Megaphone className="h-5 w-5" aria-hidden="true" />}
-              label="Messages Sent Today"
-              value={sentToday.toLocaleString('en-US')}
-              hint="Across all campaigns"
-            />
-            <MetricCard
-              icon={<CalendarClock className="h-5 w-5" aria-hidden="true" />}
               label="Scheduled Campaigns"
               value={data?.totals.scheduledCampaigns ?? 0}
               hint={
@@ -316,230 +669,287 @@ export default function Dashboard() {
               hint={`${readToday.toLocaleString('en-US')} read · ${failedToday.toLocaleString('en-US')} failed`}
             />
           </div>
+          <p className="text-[12px] text-muted-foreground mt-[-8px] mb-4">
+            Provider acceptance, delivery and read are tracked as distinct statuses.
+          </p>
 
-          <section
-            className="app-card app-card-padded space-y-3"
-            aria-label="Provider Health"
-          >
+          {/* Section C: Operational Attention */}
+          <section className="app-card app-card-padded space-y-4" aria-label="Needs Attention">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h2 className="card-title">Provider Health</h2>
-                <p className="meta-text mt-0.5">
-                  Read-only connection and recovery status. Recovery actions require an admin in Settings.
-                </p>
+                <h2 className="card-title">Attention</h2>
+                <p className="meta-text mt-0.5">Operational items requiring review.</p>
               </div>
-              <div className="flex items-center gap-2">
-                <span
-                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-semibold ${
-                    providerWarning
-                      ? 'border-destructive/40 bg-destructive/10 text-destructive'
-                      : 'border-success/40 bg-success/10 text-success'
-                  }`}
-                >
-                  <span className={`h-1.5 w-1.5 rounded-full ${providerWarning ? 'bg-destructive' : 'bg-success'}`} aria-hidden="true" />
-                  {providerBlocked ? 'Blocked' : providerHealth?.providerAuthFailed ? 'Auth failed' : providerUnavailable ? 'Unavailable' : 'Healthy'}
-                </span>
-                {providerHealth ? (
-                  <Link
-                    to="/settings"
-                    className="text-xs font-semibold text-primary hover:underline"
-                  >
-                    Manage
-                  </Link>
-                ) : null}
-              </div>
-            </div>
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-              <div className="rounded-lg border border-border bg-card px-3 py-2.5">
-                <p className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">Provider</p>
-                <p className="mt-1 truncate text-sm font-semibold text-foreground">{providerHealth?.provider ?? 'unknown'}</p>
-              </div>
-              <div className="rounded-lg border border-border bg-card px-3 py-2.5">
-                <p className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">Connection</p>
-                <p className={`mt-1 text-sm font-semibold ${providerUnavailable ? 'text-destructive' : 'text-foreground'}`}>
-                  {providerHealth?.connection?.status ?? 'UNAVAILABLE'}
-                </p>
-              </div>
-              <div className="rounded-lg border border-border bg-card px-3 py-2.5">
-                <p className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">Auth</p>
-                <p className={`mt-1 text-sm font-semibold ${providerHealth?.providerAuthFailed ? 'text-destructive' : 'text-foreground'}`}>
-                  {providerHealth?.providerAuthFailed ? 'Failed' : 'Healthy'}
-                </p>
-              </div>
-              <div className="rounded-lg border border-border bg-card px-3 py-2.5">
-                <p className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">Blocked</p>
-                <p className={`mt-1 text-sm font-semibold ${providerBlocked ? 'text-destructive' : 'text-foreground'}`}>
-                  {providerBlocked ? 'Yes' : 'No'}
-                </p>
-              </div>
-            </div>
-            {providerWarning && providerHealth?.blocked?.reason ? (
-              <p className="text-xs font-normal text-destructive">{providerHealth.blocked.reason}</p>
-            ) : null}
-          </section>
-
-          {/* Execution-level progress: executions are shown as units; no synthetic batch IDs are created. */}
-          <section className="space-y-4" aria-label="Execution Progress">
-            <div className="flex flex-wrap items-end justify-between gap-2">
-              <div>
-                <h2 className="card-title">Execution Progress</h2>
-                <p className="meta-text mt-0.5">Live recipient status for each active campaign execution.</p>
-              </div>
-              <span className="text-xs font-medium text-muted-foreground">
-                {executionProgress.length} active {executionProgress.length === 1 ? 'execution' : 'executions'}
+              <span
+                className={`rounded-full border px-2.5 py-1 text-xs font-semibold ${
+                  attentionItems.length > 0
+                    ? 'border-warning/40 bg-warning/10 text-warning'
+                    : 'border-success/40 bg-success/10 text-success'
+                }`}
+              >
+                {attentionItems.length} {attentionItems.length === 1 ? 'item' : 'items'}
               </span>
             </div>
-            {executionProgress.length > 0 ? (
-              <div className="grid grid-cols-1 gap-4">
-                {executionProgress.map((execution) => {
-                  const progress = Math.min(100, Math.max(0,
-                    Number.isFinite(execution.progressPercent) ? execution.progressPercent : 0
-                  ));
-                  const statusMetrics = [
-                    ['Pending', execution.pendingRecipients],
-                    ['Processing', execution.currentlyProcessing],
-                    ['Provider accepted', execution.providerAcceptedSends],
-                    ['Delivered', execution.deliveredRecipients],
-                    ['Read', execution.readRecipients],
-                    ['Failed', execution.failedRecipients],
-                    ['Uncertain', execution.uncertainRecipients],
-                    ['Ambiguous', execution.ambiguousRecipients],
-                    ['Expired', execution.expiredRecipients],
-                  ] as const;
-
+            {attentionItems.length > 0 ? (
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                {attentionItems.map((item) => {
+                  const toneClass =
+                    item.tone === 'expired'
+                      ? 'border-warning/40 bg-warning/10'
+                      : item.tone === 'unresolved'
+                        ? 'border-warning/40 bg-warning/10'
+                        : item.tone === 'failed'
+                          ? 'border-destructive/40 bg-destructive/10'
+                          : 'border-primary/40 bg-primary/10';
+                  const textClass =
+                    item.tone === 'failed' ? 'text-destructive' : 'text-warning';
                   return (
-                    <article key={execution.executionId} className="app-card app-card-padded space-y-4">
-                      <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
-                        <div className="min-w-0">
-                          <h3 className="text-sm font-bold text-foreground">{execution.campaignName}</h3>
-                          <p className="meta-text mt-1 font-mono">Execution {execution.executionId}</p>
+                    <div
+                      key={item.title}
+                      className={`space-y-1 rounded-lg border p-3.5 ${toneClass}`}
+                    >
+                      <div className="flex items-center gap-2">
+                        <span className={`shrink-0 ${textClass}`}>{item.icon}</span>
+                        <p className="text-xs font-semibold text-foreground">{item.title}</p>
+                      </div>
+                      <p className="text-xs font-normal leading-relaxed text-muted-foreground">
+                        {item.detail}
+                      </p>
+                      {item.action ? (
+                        <div className="pt-1">
+                          <button
+                            onClick={() => navigate(item.action!.to)}
+                            className="inline-flex items-center gap-1 text-xs font-semibold text-warning hover:underline"
+                          >
+                              {item.action!.label}
+                            <ArrowRight className="h-[14px] w-[14px]" aria-hidden="true" />
+                          </button>
                         </div>
-                        <div className="shrink-0 text-left sm:text-right">
-                          <p className="text-xl font-bold tabular-nums text-foreground">{progress.toFixed(1)}%</p>
-                          <p className="meta-text">{formatCount(execution.totalRecipients)} recipients</p>
-                        </div>
-                      </div>
-                      <div
-                        className="h-2.5 overflow-hidden rounded-full bg-muted"
-                        role="progressbar"
-                        aria-label={`${execution.campaignName} progress`}
-                        aria-valuemin={0}
-                        aria-valuemax={100}
-                        aria-valuenow={progress}
-                      >
-                        <div className="h-full rounded-full bg-primary transition-all" style={{ width: `${progress}%` }} />
-                      </div>
-                      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 xl:grid-cols-8">
-                        {statusMetrics.map(([label, value]) => (
-                          <div key={label} className="rounded-lg border border-border bg-card px-3 py-2.5">
-                            <p className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">{label}</p>
-                            <p className="mt-1 text-lg font-bold tabular-nums text-foreground">{formatCount(value)}</p>
-                          </div>
-                        ))}
-                      </div>
-                    </article>
+                      ) : null}
+                    </div>
                   );
                 })}
               </div>
             ) : (
-              <div className="app-card app-card-padded">
-                <p className="text-sm text-muted-foreground">No active campaign executions.</p>
-              </div>
+              <p className="text-xs font-normal leading-relaxed text-muted-foreground">
+                Nothing needs attention right now. Today&rsquo;s sends are on track.
+              </p>
             )}
           </section>
 
-          {/* These are distinct status counts, not additive funnel stages. */}
-          <section className="app-card app-card-padded space-y-4" aria-label="Delivery Funnel">
-            <div>
-              <h2 className="card-title">Delivery Funnel</h2>
-              <p className="meta-text mt-0.5">Execution-level recipient status snapshot. Counts reflect each active execution's recipients and should not be added together as unique people across campaigns.</p>
-            </div>
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-              {([
-                ['Provider accepted', deliveryFunnel.providerAccepted, 'text-info'],
-                ['Delivered', deliveryFunnel.delivered, 'text-success'],
-                ['Read', deliveryFunnel.read, 'text-success'],
-                ['Failed', deliveryFunnel.failed, 'text-destructive'],
-                ['Uncertain', deliveryFunnel.uncertain, 'text-warning'],
-                ['Ambiguous', deliveryFunnel.ambiguous, 'text-warning'],
-                ['Expired', deliveryFunnel.expired, 'text-muted-foreground'],
-                ['Pending', deliveryFunnel.pending, 'text-foreground'],
-                ['In flight', deliveryFunnel.inFlight, 'text-primary'],
-              ] as const).map(([label, value, tone]) => (
-                <div key={label} className="rounded-lg border border-border bg-card p-3">
-                  <p className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">{label}</p>
-                  <p className={`mt-1 text-2xl font-bold tabular-nums ${tone}`}>{formatCount(value)}</p>
+          {/* Section D: Primary Execution */}
+          {primaryExecution && (
+            <section className="app-card app-card-padded space-y-4" aria-label="Primary Execution">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="card-title">Primary Execution</h2>
+                  <p className="meta-text mt-0.5">
+                    Selected: unfinished execution with in-flight recipient work first, then earliest estimated completion (execution status and deadline date not exposed by dashboard API)
+                  </p>
                 </div>
-              ))}
-            </div>
-          </section>
-
-          <section className="app-card app-card-padded space-y-4" aria-label="Completion Estimates">
-            <div>
-              <h2 className="card-title">Estimated Completion</h2>
-              <p className="meta-text mt-0.5">Provider-acceptance throughput estimates; actual completion times may vary.</p>
-            </div>
-            {executionProgress.length > 0 ? (
-              <div className="divide-y divide-border">
-                {executionProgress.map((execution) => (
-                  <div key={execution.executionId} className="flex flex-col gap-1 py-3 first:pt-0 last:pb-0 sm:flex-row sm:items-center sm:justify-between">
-                    <div className="min-w-0">
-                      <p className="text-sm font-semibold text-foreground">{execution.campaignName}</p>
-                      <p className="meta-text font-mono">{execution.executionId}</p>
-                    </div>
-                    <div className="sm:max-w-[55%] sm:text-right">
-                      <p className="text-sm font-medium text-foreground">
-                        {execution.completionEstimate?.text || 'Estimate unavailable'}
-                      </p>
-                      <p className="meta-text">Estimate only · based on recent provider-accepted sends</p>
+                <span
+                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-semibold ${
+                    primaryExecution.currentlyProcessing > 0
+                      ? 'border-success/40 bg-success/10 text-success'
+                      : 'border-muted text-muted-foreground'
+                  }`}
+                >
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      primaryExecution.currentlyProcessing > 0 ? 'bg-success' : 'bg-muted'
+                    }`} aria-hidden="true" />
+                  {primaryExecution.currentlyProcessing > 0 ? 'In-flight work' : 'Work remaining'}
+                </span>
+              </div>
+              <div className="rounded-lg border border-border bg-card p-4">
+                <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+                  <div className="min-w-0">
+                    <div className="font-semibold text-foreground">{primaryExecution.campaignName}</div>
+                      <div className="text-[12px] font-mono text-muted-foreground mt-1">
+                      Execution {primaryExecution.executionId} ·{' '}
+                      {primaryExecution.currentlyProcessing > 0 ? 'In-flight work' : 'Work remaining'}
                     </div>
                   </div>
-                ))}
+                </div>
+                <div className="mt-4">
+                  <div
+                    className="h-2.5 overflow-hidden rounded-full bg-muted"
+                    role="progressbar"
+                    aria-label={`${primaryExecution.campaignName} progress`}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={progressPct}
+                  >
+                    <div className="h-full rounded-full bg-primary transition-all" style={{ width: `${progressPct}%` }} />
+                  </div>
+                  <div className="mt-2 flex items-baseline gap-2">
+                    <span className="text-xl font-bold tabular-nums text-foreground">
+                      {progressPct}%
+                    </span>
+                    <span className="text-[13px] text-muted-foreground">
+                      · {sentOrRead.toLocaleString('en-US')} / {primaryExecution.totalRecipients.toLocaleString('en-US')} sent or read
+                    </span>
+                  </div>
+                </div>
+                <div className="mt-4 flex items-center gap-3">
+                  <span className="flex h-1.5 w-1.5 rounded-full bg-info animate-pulse" aria-hidden="true" />
+                  <span className="text-xs font-medium text-foreground">Live ETA</span>
+                  <span className="text-xs font-medium text-foreground">
+                    — estimated completion <strong className="text-foreground">{etaDisplay}</strong>{' '}
+                    {etaRemaining && <span className="text-muted-foreground">{etaRemaining}</span>}
+                  </span>
+                </div>
+                <div className="mt-3 flex items-center gap-2 px-3 py-2 rounded-lg border border-border bg-muted/50">
+                  <span className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">IST deadline</span>
+                  <span className="text-xs font-semibold text-foreground">
+                    unavailable — execution date not exposed by API
+                  </span>
+                  <span className="text-xs font-semibold text-muted-foreground">
+                    {deadlineState}
+                  </span>
+                </div>
+                <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
+                  <PrimaryStatusTile
+                    label="Pending"
+                    value={primaryExecution.pendingRecipients}
+                    sub="awaiting send"
+                    tone={statusTileTone('Pending')}
+                  />
+                  <PrimaryStatusTile
+                    label="Processing"
+                    value={primaryExecution.currentlyProcessing}
+                    sub="in flight"
+                    tone={statusTileTone('Processing')}
+                  />
+                  <PrimaryStatusTile
+                    label="Provider Accepted"
+                    value={primaryExecution.providerAcceptedSends}
+                    sub="SENT"
+                    tone={statusTileTone('Provider Accepted')}
+                  />
+                  <PrimaryStatusTile
+                    label="Delivered"
+                    value={primaryExecution.deliveredRecipients}
+                    sub="delivered"
+                    tone={statusTileTone('Delivered')}
+                  />
+                  <PrimaryStatusTile
+                    label="Read"
+                    value={primaryExecution.readRecipients}
+                    sub="read"
+                    tone={statusTileTone('Read')}
+                  />
+                  <PrimaryStatusTile
+                    label="Failed"
+                    value={primaryExecution.failedRecipients}
+                    sub="permanent"
+                    tone={statusTileTone('Failed')}
+                  />
+                  <PrimaryStatusTile
+                    label="Uncertain"
+                    value={primaryExecution.uncertainRecipients}
+                    sub="needs reconciliation"
+                    tone={statusTileTone('Uncertain')}
+                  />
+                  <PrimaryStatusTile
+                    label="Ambiguous"
+                    value={primaryExecution.ambiguousRecipients}
+                    sub="needs reconciliation"
+                    tone={statusTileTone('Ambiguous')}
+                  />
+                  <PrimaryStatusTile
+                    label="Expired"
+                    value={primaryExecution.expiredRecipients}
+                    sub="not sent"
+                    tone={statusTileTone('Expired')}
+                  />
+                </div>
               </div>
-            ) : (
-              <p className="text-sm text-muted-foreground">No active executions to estimate.</p>
-            )}
-          </section>
+            </section>
+          )}
 
-          <section className="app-card app-card-padded space-y-4" aria-label="Expired Scheduled Campaigns">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h2 className="card-title">Expired Scheduled Campaigns</h2>
-                <p className="meta-text mt-0.5">These schedules passed their same-day IST delivery deadline.</p>
+          {/* Section E: Other Executions */}
+          {otherExecutions.length > 0 && (
+            <section className="app-card app-card-padded space-y-4" aria-label="Other Executions">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="card-title">Other Executions</h2>
+                  <p className="meta-text mt-0.5">Compact views; do not compete with the primary execution.</p>
+                </div>
               </div>
-              <span className="rounded-full border border-warning/40 bg-warning/10 px-2.5 py-1 text-xs font-semibold text-warning">
-                {expiredSchedules.length} require review
-              </span>
-            </div>
-            {expiredSchedules.length > 0 ? (
               <div className="space-y-3">
-                {expiredSchedules.map((schedule) => (
-                  <div key={schedule.scheduleId} className="flex flex-col gap-2 rounded-lg border border-warning/30 bg-warning/5 p-3.5 sm:flex-row sm:items-center sm:justify-between">
-                    <div className="min-w-0">
-                      <p className="text-sm font-semibold text-foreground">{schedule.campaignName}</p>
-                      <p className="meta-text mt-1">
-                        Scheduled {formatDateTime(schedule.scheduledAt, schedule.timezone)} · {schedule.timezone}
-                      </p>
-                      <p className="meta-text mt-1">Schedule {schedule.scheduleId}</p>
+                {otherExecutions.map((execution) => {
+                  const progress = Math.min(100, Math.max(0, execution.progressPercent));
+                  const isComplete = execution.completionEstimate.text === 'Complete';
+                  const isCompletedWithFailures = execution.completionEstimate.text === 'Completed with failures';
+                  const isUnresolved = execution.completionEstimate.text?.startsWith('Unresolved');
+                  const hasInFlight = execution.currentlyProcessing > 0;
+                  const stateLabel = isComplete
+                    ? 'Complete'
+                    : isCompletedWithFailures
+                      ? 'Completed with failures'
+                      : isUnresolved
+                        ? 'Unresolved'
+                        : hasInFlight
+                          ? 'In-flight work'
+                          : 'Work remaining';
+                  const stateTone = isComplete
+                    ? 'text-success'
+                    : isCompletedWithFailures
+                      ? 'text-muted-foreground'
+                      : isUnresolved
+                        ? 'text-warning'
+                        : hasInFlight
+                          ? 'text-success'
+                          : 'text-foreground';
+                  const stateBg = isComplete
+                    ? 'bg-success/10 border-success/40'
+                    : isCompletedWithFailures
+                      ? 'bg-muted/50 border-border'
+                      : isUnresolved
+                        ? 'bg-warning/10 border-warning/40'
+                        : hasInFlight
+                          ? 'bg-success/10 border-success/40'
+                        : 'bg-muted/50 border-border';
+                  return (
+                    <div
+                      key={execution.executionId}
+                      className="flex items-start justify-between gap-3 rounded-lg border border-border bg-card p-3.5"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <div className="font-semibold text-foreground leading-tight">
+                            {execution.campaignName}
+                          </div>
+                          <span
+                            className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${stateTone} ${stateBg}`}
+                          >
+                            {stateLabel}
+                          </span>
+                        </div>
+                        <div className="text-[12px] text-muted-foreground mt-1 leading-tight">
+                          Execution {execution.executionId} ·{' '}
+                          {formatCount(execution.providerAcceptedSends + execution.deliveredRecipients + execution.readRecipients)} / {formatCount(execution.totalRecipients)} sent · execution date not exposed by API
+                        </div>
+                      </div>
+                      <div className="shrink-0 w-24">
+                        <div className="flex items-end justify-between gap-1 mt-0.5">
+                          <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                            <div className="h-full rounded-full bg-primary transition-all" style={{ width: `${progress}%` }} />
+                          </div>
+                          <span className="text-[11px] font-semibold text-foreground">
+                            {progress}%
+                          </span>
+                        </div>
+                      </div>
                     </div>
-                    <div className="flex shrink-0 flex-col items-start gap-1 sm:items-end">
-                      <span className="rounded-full border border-warning/40 bg-warning/10 px-2.5 py-1 text-xs font-semibold text-warning">
-                        {schedule.expiredStatus || 'Expired'}
-                      </span>
-                      {schedule.operatorActionRequired ? (
-                        <span className="text-xs font-semibold text-warning">Operator action required</span>
-                      ) : (
-                        <span className="text-xs text-muted-foreground">No action currently flagged</span>
-                      )}
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
-            ) : (
-              <p className="text-sm text-muted-foreground">No expired scheduled campaigns require attention.</p>
-            )}
-          </section>
+            </section>
+          )}
 
+          {/* Section F: Recent Campaign Activity */}
           <div className="grid grid-cols-1 items-start gap-6 xl:grid-cols-12">
             <section className="app-card overflow-hidden xl:col-span-8" aria-label="Recent Campaign Activity">
               <div className="flex flex-col gap-3 border-b border-border p-5 sm:flex-row sm:items-center sm:justify-between">
@@ -616,43 +1026,6 @@ export default function Dashboard() {
             </section>
 
             <div className="space-y-6 xl:col-span-4">
-              <section className="app-card app-card-padded" aria-label="Needs Attention">
-                <div className="mb-4 flex items-center justify-between border-b border-border pb-3">
-                  <h3 className="flex items-center gap-2 text-sm font-bold text-foreground">
-                    <TriangleAlert className="h-5 w-5 text-warning" aria-hidden="true" />
-                    Needs Attention
-                  </h3>
-                  <span className="rounded-full border border-warning/40 bg-warning/10 px-2 py-0.5 text-[11px] font-semibold text-warning">
-                    {attentionItems.length} {attentionItems.length === 1 ? 'item' : 'items'}
-                  </span>
-                </div>
-                {attentionItems.length > 0 ? (
-                  <div className="space-y-3">
-                    {attentionItems.map((alert) => (
-                      <div key={alert.title} className="space-y-1 rounded-lg border border-warning/40 bg-warning/10 p-3.5">
-                        <p className="text-xs font-semibold text-foreground">{alert.title}</p>
-                        <p className="text-xs font-normal leading-relaxed text-muted-foreground">{alert.detail}</p>
-                        {alert.action ? (
-                          <div className="pt-1">
-                            <button
-                              onClick={() => navigate(alert.action!.to)}
-                              className="inline-flex items-center gap-1 text-xs font-semibold text-warning hover:underline"
-                            >
-                              {alert.action.label}
-                              <ArrowRight className="h-[14px] w-[14px]" aria-hidden="true" />
-                            </button>
-                          </div>
-                        ) : null}
-                      </div>
-                    ))}
-                  </div>
-                ) : (
-                  <p className="text-xs font-normal leading-relaxed text-muted-foreground">
-                    Nothing needs attention right now. Today&rsquo;s sends are on track.
-                  </p>
-                )}
-              </section>
-
               <section className="app-card app-card-padded" aria-label="Upcoming Dispatches">
                 <div className="mb-4 flex items-center justify-between border-b border-border pb-3">
                   <h3 className="flex items-center gap-2 text-sm font-bold text-foreground">
@@ -663,19 +1036,87 @@ export default function Dashboard() {
                     {upcoming.length} scheduled
                   </span>
                 </div>
-                {upcoming.length > 0 ? (
+                {projectionLoading ? (
+                  <p className="text-xs font-normal text-muted-foreground">Loading projected ETA…</p>
+                ) : projectionError ? (
+                  <p className="text-xs font-normal text-destructive">{projectionError}</p>
+                ) : upcoming.length > 0 ? (
                   <div className="space-y-3">
-                    {upcoming.map((item) => (
-                      <div key={item.title} className="space-y-2 rounded-lg border border-border bg-card p-3.5 transition-colors hover:border-muted-foreground/40">
-                        <div className="flex items-start justify-between gap-2">
-                          <span className="text-xs font-bold leading-tight text-foreground">{item.title}</span>
-                          <span className="whitespace-nowrap rounded border border-primary/40 bg-primary/10 px-2 py-0.5 text-[11px] font-semibold text-primary">
-                            {item.status}
-                          </span>
+                    {upcoming.map((item) => {
+                      const dispatchClass = 'space-y-2 rounded-lg border p-3.5 transition-colors border-border bg-card hover:border-muted-foreground/40';
+                      return (
+                        <div key={item.title} className={dispatchClass}>
+                          <div className="flex items-start justify-between gap-2">
+                            <span className="text-xs font-bold leading-tight text-foreground">{item.title}</span>
+                            <span className="whitespace-nowrap rounded border px-2 py-0.5 text-[11px] font-semibold border-primary/40 bg-primary/10 text-primary">
+                              {item.status}
+                            </span>
+                          </div>
+                          <p className="text-xs font-normal text-muted-foreground">{item.meta}</p>
+                          {/* Projected ETA from historical throughput (pre-scheduling, not live) */}
+                          <div className="mt-2 rounded-lg border border-primary/40 bg-primary/5 p-2.5">
+                            <p className="text-[11px] font-semibold uppercase tracking-wider text-primary">
+                              Projected ETA
+                            </p>
+                            {projection && projection.available && projection.projectedDurationMinutes != null && projection.projectedCompletionAt != null
+                              ? (
+                                <>
+                                  <p className="mt-1 text-xs font-normal text-muted-foreground">
+                                    Projected duration{' '}
+                                    <span className="font-semibold text-foreground">
+                                      ~{projection.projectedDurationMinutes} min
+                                    </span>
+                                  </p>
+                                  <p className="mt-1 text-xs font-normal text-muted-foreground">
+                                    Projected completion{' '}
+                                    <span className="font-semibold text-foreground">
+                                      {formatTimeOnly(projection.projectedCompletionAt)}
+                                    </span>
+                                  </p>
+                                  <p className="mt-1 text-xs font-normal text-muted-foreground">
+                                    IST deadline result:{' '}
+                                    <span
+                                      className={`font-semibold ${
+                                        projection.withinDeadline === true
+                                          ? 'text-success'
+                                          : projection.withinDeadline === false
+                                            ? 'text-destructive'
+                                            : 'text-muted-foreground'
+                                      }`}
+                                    >
+                                      {projection.withinDeadline === true
+                                        ? `Within deadline${typeof projection.minutesToDeadline === 'number' && Number.isFinite(projection.minutesToDeadline) ? ` (${projection.minutesToDeadline} min remaining)` : ''}`
+                                        : projection.withinDeadline === false
+                                          ? `Exceeds deadline${typeof projection.minutesToDeadline === 'number' && Number.isFinite(projection.minutesToDeadline) ? ` by ${Math.abs(projection.minutesToDeadline)} min` : ''}`
+                                          : 'Deadline result unavailable'}
+                                    </span>
+                                  </p>
+                                  <p className="mt-1 text-xs font-normal text-muted-foreground">
+                                    IST deadline: <span className="font-semibold text-foreground">{formatISTDateTime(projection.deadlineAt)}</span>
+                                  </p>
+                                </>
+                              ) : projection && !projection.available
+                                ? (
+                                  <>
+                                    <p className="mt-1 text-xs font-normal text-muted-foreground">
+                                      Projected ETA unavailable — {projection.reason ?? 'insufficient historical data'}
+                                    </p>
+                                    <p className="mt-1 text-xs font-normal text-muted-foreground">
+                                      Deadline assessment cannot be established without a valid projection.
+                                    </p>
+                                  </>
+                                ) : null}
+                          </div>
+                          {projection && projection.available && projection.withinDeadline === false && (
+                            <div className="mt-2 rounded-lg border border-warning/40 bg-warning/10 p-2">
+                              <p className="text-[11px] font-semibold text-warning">
+                                Projected completion exceeds the IST deadline. Recipients not sent by the deadline will not be claimed; no automatic next-day carryover.
+                              </p>
+                            </div>
+                          )}
                         </div>
-                        <p className="text-xs font-normal text-muted-foreground">{item.meta}</p>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 ) : (
                   <p className="text-xs font-normal leading-relaxed text-muted-foreground">
@@ -725,8 +1166,110 @@ export default function Dashboard() {
               </section>
             </div>
           </div>
+
+          {/* Section H: Provider Health */}
+          <section className="app-card app-card-padded space-y-4" aria-label="Provider Health">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="card-title">Provider Health</h2>
+                <p className="meta-text mt-0.5">
+                  Read-only connection and recovery status. Recovery actions require an admin in Settings.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <span
+                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-semibold ${
+                    providerWarning
+                      ? 'border-destructive/40 bg-destructive/10 text-destructive'
+                      : providerHealth
+                        ? 'border-success/40 bg-success/10 text-success'
+                        : 'border-border bg-muted text-muted-foreground'
+                  }`}
+                >
+                  <span className={`h-1.5 w-1.5 rounded-full ${providerWarning ? 'bg-destructive' : providerHealth ? 'bg-success' : 'bg-muted'}`} aria-hidden="true" />
+                  {providerHealth
+                    ? providerBlocked ? 'Blocked' : providerAuthFailed ? 'Auth failed' : !providerAuthValid ? 'Auth unknown' : providerConnectionStatus === 'CONNECTED' ? 'Healthy' : providerConnectionStatus === 'DISCONNECTED' ? 'Disconnected' : providerConnectionStatus === 'CONNECTING' ? 'Connecting' : 'Unavailable'
+                    : 'Unknown'}
+                </span>
+                {providerHealth ? (
+                  <Link
+                    to="/settings"
+                    className="text-xs font-semibold text-primary hover:underline"
+                  >
+                    Manage
+                  </Link>
+                ) : null}
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+              <div className="rounded-lg border border-border bg-card px-3 py-2.5">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">Connection state</div>
+                <p className={`mt-1 truncate text-sm font-semibold ${
+                  providerConnectionStatus === 'CONNECTED' ? 'text-success'
+                  : providerConnectionStatus === 'DISCONNECTED' ? 'text-destructive'
+                  : providerConnectionStatus === 'CONNECTING' ? 'text-warning'
+                  : 'text-muted-foreground'
+                }`}>
+                  {providerConnectionStatus ?? 'Unknown'}
+                </p>
+                <p className="mt-1 text-[11px] font-normal text-muted-foreground">
+                  {providerConnectionStatus === 'CONNECTED'
+                    ? 'Connection is established.'
+                    : providerConnectionStatus === 'DISCONNECTED'
+                      ? 'Connection is disconnected.'
+                      : providerConnectionStatus === 'CONNECTING'
+                        ? 'Connection is in progress.'
+                        : 'Connection status unavailable.'}
+                </p>
+              </div>
+              <div className="rounded-lg border border-border bg-card px-3 py-2.5">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">Authentication state</div>
+                <p className={`mt-1 text-sm font-semibold ${providerAuthFailed ? 'text-destructive' : providerAuthValid ? 'text-success' : 'text-muted-foreground'}`}>
+                  {providerAuthFailed ? 'Auth failed' : providerAuthValid ? 'Healthy' : 'Unknown'}
+                </p>
+                <p className="mt-1 text-[11px] font-normal text-muted-foreground">
+                  {providerAuthUnknown || !providerHealth
+                    ? 'Authentication state not available.'
+                    : 'Authentication state reported by provider health snapshot.'}
+                </p>
+              </div>
+              <div className="rounded-lg border border-border bg-card px-3 py-2.5">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">Sending availability</div>
+                <p className={`mt-1 text-sm font-semibold ${providerSendingAvailable ? 'text-success' : providerHealth ? 'text-destructive' : 'text-muted-foreground'}`}>
+                  {providerSendingAvailable ? 'Available' : providerHealth ? 'Unavailable' : 'Unknown'}
+                </p>
+                <p className="mt-1 text-[11px] font-normal text-muted-foreground">
+                  {providerHealth
+                    ? providerSendingAvailable
+                      ? `${deliveryFunnel.inFlight > 0 ? `${deliveryFunnel.inFlight.toLocaleString('en-US')} recipients in flight` : 'no recipients currently in flight'}`
+                      : 'Sending is not available (connection, authentication, or provider block).'
+                    : 'Sending availability unknown.'}
+                </p>
+              </div>
+              <div className="rounded-lg border border-border bg-card px-3 py-2.5">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">Provider</div>
+                <p className="mt-1 truncate text-sm font-semibold text-foreground">{providerHealth?.provider ?? 'Unknown'}</p>
+              </div>
+            </div>
+            {providerWarning && providerHealth?.blocked?.reason ? (
+              <p className="text-xs font-normal text-destructive">{providerHealth.blocked.reason}</p>
+            ) : null}
+            <p className="text-[12px] text-muted-foreground mt-3">
+              Connection, authentication and sending availability are shown separately. A healthy
+              authentication does not imply a healthy connection or available sending.
+            </p>
+          </section>
         </div>
       </main>
     </div>
+  );
+}
+
+function executionProgressSomeActiveWork(data: DashboardData | null): boolean {
+  if (!data) return false;
+  return data.executionProgress.some(
+    (e) =>
+      !e.completionEstimate ||
+      (e.completionEstimate.text !== 'Complete' && e.completionEstimate.text !== 'Completed with failures'),
   );
 }
