@@ -91,7 +91,7 @@ export const deleteBackup: RequestHandler = async (req, res) => {
 export const restoreBackup: RequestHandler = async (req, res) => {
   const backupId = String(req.params.id);
   try {
-    const body = (req.body ?? {}) as { confirmRestore?: unknown; confirmBackupId?: unknown };
+    const body = (req.body ?? {}) as { confirmRestore?: unknown; confirmBackupId?: unknown; allowLegacyUnencrypted?: unknown };
     if (body.confirmRestore !== true) {
       return res.status(400).json({
         success: false,
@@ -113,6 +113,7 @@ export const restoreBackup: RequestHandler = async (req, res) => {
 
     const result = await backupService.restoreBackup(backupId, {
       confirmed: true,
+      allowLegacyUnencrypted: body.allowLegacyUnencrypted === true,
       audit: { req, trigger: 'MANUAL' },
     });
     return res.json({ success: true, data: result });

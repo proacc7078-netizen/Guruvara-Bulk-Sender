@@ -4,11 +4,13 @@ import { prisma } from '../config/db';
 import {
   checkCampaignSchedulable,
   findCampaignSchedule,
+  resolveScheduledInstant,
   serializeSchedule,
   validateScheduleInput,
   SerializedSchedule,
   ScheduleIssue,
 } from '../utils/campaignSchedule.util';
+import { projectEtaForSchedule, EtaProjectionResult } from '../utils/campaignEtaProjection.util';
 import { recordAuditSafe } from '../services/audit.service';
 
 /**
@@ -234,6 +236,62 @@ export const cancelCampaignSchedule = async (req: Request, res: Response) => {
     recordAuditSafe('CAMPAIGN_SCHEDULE_CANCEL', req, { campaignId, scheduleId: cancelled.id });
     return scheduleResponse(res, serializeSchedule(cancelled));
   } catch (error) {
-    return scheduleError(res, 500, 'INTERNAL_ERROR', 'Failed to cancel campaign schedule');
+    return scheduleError(res, 500, 'INTERNAL_ERROR', 'Failed to cancel schedule');
+  }
+};
+
+/**
+ * Phase 5 — Pre-scheduling ETA projection.
+ *
+ * Returns a planning estimate of completion time for a campaign scheduled at
+ * the requested instant, based on historical provider-accepted throughput.
+ * Distinct from the live ETA computed after execution starts; never overwrites
+ * it. No arbitrary sending rate is assumed — unavailable when history is
+ * insufficient.
+ */
+export const getCampaignScheduleProjection = async (req: Request, res: Response) => {
+  try {
+    const campaignId = campaignIdFrom(req);
+    if (!campaignId) {
+      return scheduleError(res, 400, 'VALIDATION_ERROR', 'Invalid campaign ID');
+    }
+
+    const body = (req.query ?? {}) as Record<string, unknown>;
+    const scheduledAtRaw = body.scheduledAt;
+    const timezoneRaw = body.timezone;
+
+    if (!scheduledAtRaw || typeof scheduledAtRaw !== 'string') {
+      return scheduleError(res, 400, 'VALIDATION_ERROR', 'scheduledAt is required.');
+    }
+    if (!timezoneRaw || typeof timezoneRaw !== 'string') {
+      return scheduleError(res, 400, 'VALIDATION_ERROR', 'timezone is required.');
+    }
+
+    // Resolve the naive wall clock in the selected timezone to a real instant,
+    // exactly as createCampaignSchedule does, so the projection's deadline
+    // check uses the same instant the schedule would store.
+    const resolved = resolveScheduledInstant(scheduledAtRaw, timezoneRaw);
+    if (!resolved.ok) {
+      return scheduleError(res, 400, resolved.issue.code, resolved.issue.message);
+    }
+    const scheduledAt = resolved.instant;
+
+    const campaign = await prisma.campaign.findUnique({
+      where: { id: campaignId },
+      select: { id: true, status: true },
+    });
+    if (!campaign) {
+      return scheduleError(res, 404, 'CAMPAIGN_NOT_FOUND', 'Campaign not found');
+    }
+
+    const projection: EtaProjectionResult = await projectEtaForSchedule(
+      campaignId,
+      scheduledAt,
+      timezoneRaw
+    );
+
+    return res.status(200).json({ success: true, data: projection });
+  } catch (error) {
+    return scheduleError(res, 500, 'INTERNAL_ERROR', 'Failed to compute schedule projection.');
   }
 };

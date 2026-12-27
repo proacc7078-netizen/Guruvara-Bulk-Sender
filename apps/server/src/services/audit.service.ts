@@ -58,5 +58,11 @@ export function recordAuditSafe(
   req?: Request,
   metadata: Record<string, unknown> = {}
 ): void {
-  void recordAudit(action, req, metadata).catch(() => {});
+  void recordAudit(action, req, metadata).catch((error) => {
+    console.error('[AUDIT_ERROR]', {
+      action,
+      requestId: req?.requestId,
+      error: error instanceof Error ? error.name : 'NonError',
+    });
+  });
 }

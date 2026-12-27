@@ -24,6 +24,7 @@ export type RecipientStatus =
   | 'READ'
   | 'FAILED'
   | 'UNCERTAIN'
+  | 'AMBIGUOUS' // Provider acceptance uncertain; requires operator reconciliation
   | 'EXPIRED';
 
 export const RECIPIENT_STATUSES: RecipientStatus[] = [
@@ -35,6 +36,7 @@ export const RECIPIENT_STATUSES: RecipientStatus[] = [
   'READ',
   'FAILED',
   'UNCERTAIN',
+  'AMBIGUOUS',
   'EXPIRED',
 ];
 
@@ -59,6 +61,22 @@ export const TERMINAL_RECIPIENT_STATUSES: RecipientStatus[] = [
   'READ',
   'FAILED',
   'EXPIRED',
+];
+
+/**
+ * Recipient statuses that are not a final delivery outcome.
+ *
+ * PENDING / SENDING / RUNNING remain auto-sendable by the worker (subject to
+ * the deadline and sendable rules). UNCERTAIN and AMBIGUOUS will never be
+ * auto-sent: they require operator reconciliation before any further action.
+ * Neither group should be reported as "Complete" while present.
+ */
+export const UNRESOLVED_RECIPIENT_STATUSES: RecipientStatus[] = [
+  'PENDING',
+  'SENDING',
+  'RUNNING',
+  'UNCERTAIN',
+  'AMBIGUOUS',
 ];
 
 /**
@@ -168,6 +186,7 @@ export const RECIPIENT_STATUS_LABELS: Record<RecipientStatus, string> = {
   READ: 'Read',
   FAILED: 'Failed',
   UNCERTAIN: 'Uncertain',
+  AMBIGUOUS: 'Ambiguous',
   EXPIRED: 'Expired',
 };
 
@@ -180,5 +199,6 @@ export const RECIPIENT_STATUS_DESCRIPTIONS: Record<RecipientStatus, string> = {
   READ: 'Message read by recipient',
   FAILED: 'Provider permanently rejected message',
   UNCERTAIN: 'Outcome unknown (crash/restart during send); requires reconciliation',
+  AMBIGUOUS: 'Provider acceptance uncertain; requires operator reconciliation before re-send.',
   EXPIRED: 'Hard stop deadline passed; never sent',
 };

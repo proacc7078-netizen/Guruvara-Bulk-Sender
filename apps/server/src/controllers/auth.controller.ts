@@ -1,6 +1,7 @@
 import { Request, Response } from 'express';
 import argon2 from 'argon2';
 import { prisma } from '../config/db';
+import { SESSION_COOKIE_NAME, clearSessionCookie, passwordFingerprint } from '../config/session.config';
 import { recordAudit } from '../services/audit.service';
 import { toProfile } from './users.controller';
 import { getLoginLockout, recordLoginAttempt } from '../services/loginProtection.service';
@@ -23,8 +24,12 @@ async function getDummyPasswordHash(): Promise<string> {
 async function safeAudit(action: string, req: Request, metadata: Record<string, unknown> = {}): Promise<void> {
   try {
     await recordAudit(action, req, metadata);
-  } catch {
-    // Audit storage must not prevent authentication responses.
+  } catch (error) {
+    console.error('[AUDIT_ERROR]', {
+      action,
+      requestId: req.requestId,
+      error: error instanceof Error ? error.name : 'NonError',
+    });
   }
 }
 
@@ -85,6 +90,9 @@ export const login = async (req: Request, res: Response) => {
     req.session.regenerate((error) => (error ? reject(error) : resolve()));
   });
   req.session.userId = user.id;
+  req.session.passwordFingerprint = passwordFingerprint(user.password);
+  req.session.createdAt = Date.now();
+  req.session.lastActivityAt = Date.now();
   await new Promise<void>((resolve, reject) => {
     req.session.save((error) => (error ? reject(error) : resolve()));
   });
@@ -102,7 +110,10 @@ export const logout = async (req: Request, res: Response) => {
   await new Promise<void>((resolve, reject) => {
     req.session.destroy((error) => (error ? reject(error) : resolve()));
   });
-  res.clearCookie('connect.sid');
+  clearSessionCookie(res, {
+    isProduction: process.env.NODE_ENV === 'production',
+    cookieName: SESSION_COOKIE_NAME,
+  });
   return res.json({ success: true, data: {} });
 };
 
@@ -135,17 +146,22 @@ export const changePassword = async (req: Request, res: Response) => {
   }
 
   const passwordHash = await argon2.hash(newPassword);
-  await prisma.user.update({ where: { id: user.id }, data: { password: passwordHash } });
+  await prisma.$transaction(async (tx) => {
+    await tx.user.update({ where: { id: user.id }, data: { password: passwordHash } });
+    await recordAudit('PASSWORD_CHANGED', req, { actorUserId: user.id, actorEmail: user.email }, tx);
+  });
 
   await new Promise<void>((resolve, reject) => {
     req.session.regenerate((error) => (error ? reject(error) : resolve()));
   });
   req.session.userId = user.id;
+  req.session.passwordFingerprint = passwordFingerprint(passwordHash);
+  req.session.createdAt = Date.now();
+  req.session.lastActivityAt = Date.now();
   await new Promise<void>((resolve, reject) => {
     req.session.save((error) => (error ? reject(error) : resolve()));
   });
 
-  await safeAudit('PASSWORD_CHANGED', req, { actorUserId, actorEmail: user.email });
   return res.json({ success: true, data: {} });
 };
 

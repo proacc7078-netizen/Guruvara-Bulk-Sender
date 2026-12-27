@@ -7,18 +7,22 @@ import {
   createCampaignSchedule,
   updateCampaignSchedule,
   cancelCampaignSchedule,
+  getCampaignScheduleProjection,
 } from '../controllers/campaignSchedule.controller';
 import {
   getExecution,
   createExecution,
   rerunExecution,
-  pauseExecution,
-  resumeExecution,
   rerunFailedExecution,
   cancelExecutionRoute,
   sendExecutionRecipient,
 } from '../controllers/campaignExecution.controller';
-import { stopExecution, allowRepeatExecution } from '../controllers/campaignSafety.controller';
+import {
+  pauseExecution,
+  resumeExecution,
+  stopExecution,
+  allowRepeatExecution,
+} from '../controllers/campaignSafety.controller';
 import { requireAuth, requireRole } from '../middleware/auth.middleware';
 import { ROLE } from '../utils/roles.util';
 
@@ -42,14 +46,16 @@ router.get('/:id/schedule', getCampaignSchedule);
 router.post('/:id/schedule', createCampaignSchedule);
 router.patch('/:id/schedule', updateCampaignSchedule);
 router.post('/:id/schedule/cancel', cancelCampaignSchedule);
+// Phase 5: pre-scheduling ETA projection (planning only, no execution)
+router.get('/:id/schedule/projection', getCampaignScheduleProjection);
 // Phase 4.5: execution foundation (internal, no sending/dispatching)
 router.get('/:id/execution', getExecution);
 router.post('/:id/execution', requireRole(ROLE.ADMIN, ROLE.PRO), createExecution);
 // Reusable campaigns: create another execution without touching previous ones.
 router.post('/:id/execution/rerun', requireRole(ROLE.ADMIN, ROLE.PRO), rerunExecution);
 // Execution operational controls
-router.post('/:id/execution/pause', requireRole(ROLE.ADMIN, ROLE.PRO), pauseExecution);
-router.post('/:id/execution/resume', requireRole(ROLE.ADMIN), resumeExecution);
+router.post('/:id/execution/:executionId/pause', requireRole(ROLE.ADMIN, ROLE.PRO), pauseExecution);
+router.post('/:id/execution/:executionId/resume', requireRole(ROLE.ADMIN), resumeExecution);
 router.post('/:id/execution/:executionId/stop', requireRole(ROLE.ADMIN), stopExecution);
 router.post('/:id/execution/rerun-failed', requireRole(ROLE.ADMIN, ROLE.PRO), rerunFailedExecution);
 router.post('/:id/execution/cancel', requireRole(ROLE.ADMIN), cancelExecutionRoute);

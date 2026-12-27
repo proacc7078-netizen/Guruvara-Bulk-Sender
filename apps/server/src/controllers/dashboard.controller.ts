@@ -98,41 +98,64 @@ export const getDashboardSummary = async (req: Request, res: Response) => {
     const recipients = exec.recipients;
     const total = recipients.length;
     const pending = recipients.filter((r) => r.status === 'PENDING').length;
-    const inFlight = recipients.filter((r) => r.status === 'SENDING').length;
+    const inFlight = recipients.filter(
+      (r) => r.status === 'SENDING' || r.status === 'RUNNING'
+    ).length;
     const sent = recipients.filter((r) => r.status === 'SENT').length;
     const delivered = recipients.filter((r) => r.status === 'DELIVERED').length;
     const read = recipients.filter((r) => r.status === 'READ').length;
     const failed = recipients.filter((r) => r.status === 'FAILED').length;
+    const expired = recipients.filter((r) => r.status === 'EXPIRED').length;
     const uncertain = recipients.filter((r) => r.status === 'UNCERTAIN').length;
     const ambiguous = recipients.filter((r) => r.status === 'AMBIGUOUS').length;
-    const expired = recipients.filter((r) => r.status === 'EXPIRED').length;
 
-    // SENT + DELIVERED + READ count as progress. PENDING, SENDING, FAILED,
-    // UNCERTAIN, AMBIGUOUS and EXPIRED are unresolved or non-delivered, so they
-    // never inflate the completion percentage.
-    const completed = sent + delivered + read;
+    // SENT + DELIVERED + READ count as delivery progress. FAILED and EXPIRED are
+    // terminal non-delivery outcomes. PENDING / SENDING / RUNNING are remaining
+    // auto-sendable work. UNCERTAIN / AMBIGUOUS will never auto-complete and
+    // require operator attention; none of them should be reported as Complete.
+    const deliveredCount = sent + delivered + read;
+    const remainingWork = pending + inFlight;
+    const unresolved = uncertain + ambiguous;
 
-    const windowStart = new Date(new Date().getTime() - 30 * 60 * 1000);
-    const sentInWindow = recipients.filter(
-      (r) => r.sentAt && r.sentAt >= windowStart
-    ).length;
+    const nowMs = Date.now();
+    const windowStartMs = nowMs - 30 * 60 * 1000;
+    const sentInWindow = recipients.filter((r) => {
+      const sentAtMs = r.sentAt ? r.sentAt.getTime() : null;
+      // Honest throughput: only count real, non-future provider-accepted sends.
+      return (
+        sentAtMs != null &&
+        Number.isFinite(sentAtMs) &&
+        sentAtMs <= nowMs &&
+        sentAtMs >= windowStartMs
+      );
+    }).length;
     const ratePerMinute = sentInWindow / 30;
 
     let estimateText, estimateMinutes, estimateAt;
-    const hasPendingOrInFlight = pending > 0 || inFlight > 0 || uncertain > 0 || expired > 0;
-
-    if (!hasPendingOrInFlight) {
-      estimateText = 'Complete';
-      estimateMinutes = 0;
-      estimateAt = new Date();
-    } else if (ratePerMinute > 0) {
-      estimateMinutes = Math.ceil(pending / ratePerMinute);
-      estimateAt = new Date(Date.now() + estimateMinutes * 60 * 1000);
-      estimateText = `Est. ${estimateAt.toLocaleTimeString()} (${estimateMinutes} min remaining)`;
-    } else {
-      estimateText = 'Estimate unavailable — no provider-accepted sends in window';
+    if (remainingWork > 0) {
+      // Actual remaining send workload: pending plus in-flight accepts.
+      if (Number.isFinite(ratePerMinute) && ratePerMinute > 0) {
+        estimateMinutes = Math.ceil(remainingWork / ratePerMinute);
+        estimateAt = new Date(nowMs + estimateMinutes * 60 * 1000);
+        estimateText = `Est. ${estimateAt.toLocaleTimeString()} (${estimateMinutes} min remaining)`;
+      } else {
+        estimateText = 'Estimate unavailable — no provider-accepted sends in window';
+        estimateMinutes = null;
+        estimateAt = null;
+      }
+    } else if (unresolved > 0) {
+      estimateText = 'Unresolved — operator attention required';
       estimateMinutes = null;
       estimateAt = null;
+    } else {
+      // No remaining auto-sendable work and no unresolved recipients.
+      if (failed > 0 || expired > 0) {
+        estimateText = 'Completed with failures';
+      } else {
+        estimateText = 'Complete';
+      }
+      estimateMinutes = 0;
+      estimateAt = new Date(nowMs);
     }
 
     return {
@@ -148,11 +171,11 @@ export const getDashboardSummary = async (req: Request, res: Response) => {
       uncertainRecipients: uncertain,
       ambiguousRecipients: ambiguous,
       expiredRecipients: expired,
-      progressPercent: total > 0 ? Math.round(completed / total * 100) : 0,
+      progressPercent: total > 0 ? Math.round(deliveredCount / total * 100) : 0,
       completionEstimate: {
         text: estimateText,
         minutesRemaining: estimateMinutes,
-        estimatedAt: estimateAt?.toISOString(),
+        estimatedAt: estimateAt ? estimateAt.toISOString() : null,
         isEstimate: true,
       },
     };

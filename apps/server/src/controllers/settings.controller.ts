@@ -1,5 +1,6 @@
 import { Request, Response, RequestHandler } from 'express';
 import { prisma } from '../config/db';
+import { resolveSessionTimeouts } from '../config/session.config';
 import { recordAuditSafe } from '../services/audit.service';
 import { publicStatus } from '../services/google-sync.service';
 import { resolveWhatsAppConfigState, isProviderConfigured, isWebhookConfigured, getWhatsAppMaxRetries } from '../services/whatsapp/config';
@@ -148,8 +149,9 @@ export const getSettings: RequestHandler = async (req, res, next) => {
     const schedulerRunning = serverApp?.scheduler?.isRunning?.() ?? false;
     const pollIntervalMs = Number(process.env.SCHEDULER_POLL_INTERVAL_MS) || 60000;
     const batchSize = Number(process.env.SCHEDULER_BATCH_SIZE) || 25;
-    const sessionMaxAgeMs = Number(process.env.SESSION_MAX_AGE_MS) || 24 * 60 * 60 * 1000;
+    const { idleTimeoutMs, absoluteTimeoutMs } = resolveSessionTimeouts();
     const actorUserId = typeof req.session?.userId === 'string' ? req.session.userId : null;
+    const sessionCreatedAt = (req.session as { createdAt?: number } | undefined)?.createdAt;
     const actorUser = actorUserId
       ? await prisma.user.findUnique({ where: { id: actorUserId }, select: { lastLoginAt: true } })
       : null;
@@ -194,7 +196,12 @@ export const getSettings: RequestHandler = async (req, res, next) => {
         security: {
           twoFactorEnabled: false,
           sessionActive: Boolean(actorUserId),
-          sessionExpiry: actorUserId ? new Date(Date.now() + sessionMaxAgeMs).toISOString() : undefined,
+          sessionIdleTimeoutMs: idleTimeoutMs,
+          sessionAbsoluteTimeoutMs: absoluteTimeoutMs,
+          sessionExpiry: actorUserId
+            ? new Date((typeof sessionCreatedAt === 'number' ? sessionCreatedAt : Date.now()) + absoluteTimeoutMs).toISOString()
+            : undefined,
+          sessionStore: 'memory',
           lastLoginAt: actorUser?.lastLoginAt?.toISOString(),
           activeSessionCount: actorUserId ? 1 : 0,
         },
