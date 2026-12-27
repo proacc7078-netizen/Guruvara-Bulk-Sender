@@ -1,28 +1,119 @@
-import { Request, Response, NextFunction } from 'express';
+import type { NextFunction, Request, Response } from 'express';
+
+import { SESSION_COOKIE_NAME, clearSessionCookie, passwordFingerprint } from '../config/session.config';
 import { prisma } from '../config/db';
 import { recordAuditSafe } from '../services/audit.service';
 import { isRole, Role, ROLE } from '../utils/roles.util';
 
-export const requireAuth = (req: Request, res: Response, next: NextFunction) => {
-  if (!req.session || !req.session.userId) {
-    return res.status(401).json({ success: false, error: { code: 'UNAUTHORIZED', message: 'Not authenticated' } });
+interface AuthenticatedUser {
+  id: string;
+  role: string;
+  password: string;
+}
+
+type AuthFailure =
+  | 'UNAUTHENTICATED'
+  | 'USER_NOT_FOUND'
+  | 'MISSING_FINGERPRINT'
+  | 'PASSWORD_CHANGED';
+
+type AuthResult =
+  | { user: AuthenticatedUser }
+  | { reason: AuthFailure };
+
+function unauthorized(res: Response): void {
+  res.status(401).json({ success: false, error: { code: 'UNAUTHORIZED', message: 'Not authenticated' } });
+}
+
+function forbidden(req: Request, res: Response, actualRole: string): void {
+  recordAuditSafe('AUTHORIZATION_DENIED', req, {
+    requiredRoles: [ROLE.ADMIN],
+    actualRole,
+    method: req.method,
+    path: req.originalUrl,
+  });
+  res.status(403).json({
+    success: false,
+    error: { code: 'FORBIDDEN', message: 'You do not have permission to perform this action' },
+  });
+}
+
+async function authenticate(req: Request): Promise<AuthResult> {
+  const userId = req.session?.userId;
+  if (typeof userId !== 'string' || !userId) return { reason: 'UNAUTHENTICATED' };
+
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: { id: true, role: true, password: true },
+  });
+  if (!user) return { reason: 'USER_NOT_FOUND' };
+
+  const expectedFingerprint = req.session?.passwordFingerprint;
+  if (typeof expectedFingerprint !== 'string') return { reason: 'MISSING_FINGERPRINT' };
+  if (expectedFingerprint !== passwordFingerprint(user.password)) {
+    return { reason: 'PASSWORD_CHANGED' };
   }
-  next();
-};
+
+  return { user };
+}
+
+async function rejectInvalidSession(req: Request, res: Response, reason: AuthFailure): Promise<void> {
+  recordAuditSafe('SESSION_REVOKED', req, {
+    reason,
+    method: req.method,
+    path: req.originalUrl,
+  });
+  clearSessionCookie(res, {
+    isProduction: process.env.NODE_ENV === 'production',
+    cookieName: SESSION_COOKIE_NAME,
+  });
+
+  await new Promise<void>((resolve) => {
+    req.session?.destroy(() => resolve());
+  });
+
+  const revoked = reason === 'PASSWORD_CHANGED' || reason === 'MISSING_FINGERPRINT';
+  res.status(401).json({
+    success: false,
+    error: {
+      code: revoked ? 'SESSION_REVOKED' : 'UNAUTHORIZED',
+      message: revoked
+        ? 'Session revoked. Please sign in again.'
+        : 'Not authenticated',
+    },
+  });
+}
 
 /**
- * Phase 8.1 — role authorization.
+ * Phase 8.1 — authentication and role authorization.
  *
- * The session stays exactly as it was (it only carries `userId`): the role is
- * read from the database on every guarded request. That keeps existing sessions
- * working and makes a role change take effect immediately.
- *
- * Fails closed: an unauthenticated session gets the pre-existing 401 payload
- * and any role that is not explicitly allowed (including a corrupt/unexpected
- * stored value) gets 403 FORBIDDEN.
+ * The session carries the user id plus a fingerprint of the stored password
+ * hash, createdAt and lastActivityAt. On every guarded request the user is
+ * reloaded from the database and the fingerprint is compared. That makes a
+ * password change revoke every session issued before it, while role changes
+ * take effect immediately because the role is always read from the database.
+ * Missing/legacy sessions fail closed.
  *
  * Usage: `router.use(requireAuth, requireRole(ROLE.ADMIN))`
  */
+export async function requireAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const result = await authenticate(req);
+    if ('reason' in result) {
+      if (result.reason === 'UNAUTHENTICATED') {
+        unauthorized(res);
+        return;
+      }
+      await rejectInvalidSession(req, res, result.reason);
+      return;
+    }
+    (req as unknown as { authUser?: AuthenticatedUser }).authUser = result.user;
+    next();
+  } catch (error) {
+    next(error as Error);
+  }
+}
+
 /**
  * Pre-deployment role boundary — permanent/destructive actions.
  *
@@ -32,71 +123,62 @@ export const requireAuth = (req: Request, res: Response, next: NextFunction) => 
  * This exists because the destructive endpoints live on routers that must stay
  * PRO-accessible overall (the rest of messages/campaigns/recipients is normal
  * operational work), so the ADMIN check is applied per-handler instead of by
- * gating the whole router. It uses exactly the same database-backed role read
- * and the same audit + failure semantics as `requireRole`, so there is a single
+ * gating the whole router. It uses exactly the same database-backed role read,
+ * fingerprint check and audit semantics as `requireRole`, so there is a single
  * authorization rule in the codebase rather than two.
  *
  * Usage:
  *   if (!(await denyUnlessAdmin(req, res))) return;
  */
 export async function denyUnlessAdmin(req: Request, res: Response): Promise<boolean> {
-  const userId = req.session?.userId;
-  if (typeof userId !== 'string' || !userId) {
-    res.status(401).json({ success: false, error: { code: 'UNAUTHORIZED', message: 'Not authenticated' } });
+  const result = await authenticate(req);
+  if ('reason' in result) {
+    if (result.reason === 'UNAUTHENTICATED') {
+      unauthorized(res);
+      return false;
+    }
+    await rejectInvalidSession(req, res, result.reason);
     return false;
   }
-  const user = await prisma.user.findUnique({ where: { id: userId }, select: { role: true } });
-  if (!user) {
-    res.status(401).json({ success: false, error: { code: 'UNAUTHORIZED', message: 'Not authenticated' } });
-    return false;
-  }
-  if (!isRole(user.role) || user.role !== ROLE.ADMIN) {
-    recordAuditSafe('AUTHORIZATION_DENIED', req, {
-      requiredRoles: [ROLE.ADMIN],
-      actualRole: isRole(user.role) ? user.role : '[INVALID]',
-      method: req.method,
-      path: req.originalUrl,
-    });
-    res.status(403).json({
-      success: false,
-      error: { code: 'FORBIDDEN', message: 'You do not have permission to perform this action' },
-    });
+
+  if (!isRole(result.user.role) || result.user.role !== ROLE.ADMIN) {
+    forbidden(req, res, isRole(result.user.role) ? result.user.role : '[INVALID]');
     return false;
   }
   return true;
 }
 
 export function requireRole(...allowedRoles: Role[]) {
-  return async (req: Request, res: Response, next: NextFunction) => {
+  return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
-      const userId = req.session?.userId;
-      if (typeof userId !== 'string' || !userId) {
-        return res.status(401).json({ success: false, error: { code: 'UNAUTHORIZED', message: 'Not authenticated' } });
+      const injected = (req as unknown as { authUser?: AuthenticatedUser }).authUser;
+      const result = injected ? { user: injected } : await authenticate(req);
+      if ('reason' in result) {
+        if (result.reason === 'UNAUTHENTICATED') {
+          unauthorized(res);
+          return;
+        }
+        await rejectInvalidSession(req, res, result.reason);
+        return;
       }
 
-      const user = await prisma.user.findUnique({ where: { id: userId }, select: { role: true } });
-      if (!user) {
-        // The session points at a user that no longer exists.
-        return res.status(401).json({ success: false, error: { code: 'UNAUTHORIZED', message: 'Not authenticated' } });
-      }
-
-      if (!isRole(user.role) || !allowedRoles.includes(user.role)) {
+      if (!isRole(result.user.role) || !allowedRoles.includes(result.user.role)) {
         recordAuditSafe('AUTHORIZATION_DENIED', req, {
           requiredRoles: allowedRoles,
-          actualRole: isRole(user.role) ? user.role : '[INVALID]',
+          actualRole: isRole(result.user.role) ? result.user.role : '[INVALID]',
           method: req.method,
           path: req.originalUrl,
         });
-        return res.status(403).json({
+        res.status(403).json({
           success: false,
           error: { code: 'FORBIDDEN', message: 'You do not have permission to perform this action' },
         });
+        return;
       }
 
-      return next();
+      next();
     } catch (error) {
-      return next(error);
+      next(error as Error);
     }
   };
 }
-

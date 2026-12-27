@@ -1,9 +1,6 @@
 import express from 'express';
-import cors from 'cors';
-import session from 'express-session';
 import dotenv from 'dotenv';
 import path from 'path';
-import crypto from 'crypto';
 
 import authRoutes from './routes/auth.routes';
 import dashboardRoutes from './routes/dashboard.routes';
@@ -33,29 +30,22 @@ import {
 } from './services/backup/restoreGuard.service';
 import { restoreGuardMiddleware } from './middleware/restoreGuard.middleware';
 import { initializeSqliteRuntime, prisma } from './config/db';
+import { loadSessionConfig, createSessionMiddleware, createSessionLifecycleMiddleware } from './config/session.config';
+import { loadTrustProxyConfig, applyTrustProxy } from './config/proxy.config';
+import { loadCorsOrigins, createCorsMiddleware } from './config/cors.config';
+import { createRequestContext } from './middleware/requestContext';
+import { createSecurityHeaders } from './middleware/securityHeaders';
+import { createNotFoundHandler, createErrorHandler } from './middleware/errorHandling';
 
 dotenv.config({ path: path.join(__dirname, '../../../.env') });
 
 const app = express();
 const port = process.env.PORT || 3000;
-// Optional bind address. When HOST is unset the listen call keeps the previous
-// signature, so the effective binding is unchanged (all interfaces, as before).
-const host = process.env.HOST?.trim() || undefined;
 const isProduction = process.env.NODE_ENV === 'production';
-const configuredSessionSecret = process.env.SESSION_SECRET;
-const sessionSecret =
-  configuredSessionSecret && configuredSessionSecret.length >= 32
-    ? configuredSessionSecret
-    : isProduction
-      ? undefined
-      : crypto.randomBytes(32).toString('hex');
-
-if (!sessionSecret) {
-  throw new Error('SESSION_SECRET must be set to at least 32 characters in production');
-}
-
-const sessionMaxAgeMs = Number(process.env.SESSION_MAX_AGE_MS) || 24 * 60 * 60 * 1000;
-const corsOrigin = process.env.CORS_ORIGIN || 'http://localhost:5173';
+const sessionConfig = loadSessionConfig(process.env);
+const proxyConfig = loadTrustProxyConfig(process.env);
+const corsConfig = loadCorsOrigins(process.env);
+const host = process.env.HOST?.trim() || (isProduction ? '127.0.0.1' : undefined);
 
 // Phase I — Safe Startup Mode. Default FALSE so background workers (execution
 // queue, campaign scheduler) do not start unless explicitly enabled.
@@ -65,27 +55,25 @@ const corsOrigin = process.env.CORS_ORIGIN || 'http://localhost:5173';
 const backgroundWorkEnabled = (process.env.BACKGROUND_WORK_ENABLED ?? 'false').toLowerCase() === 'true';
 const backupScheduleEnabled = (process.env.BACKUP_SCHEDULE_ENABLED ?? 'false').toLowerCase() === 'true';
 
+if (isProduction) {
+  if (proxyConfig.source === 'disabled') {
+    console.warn('[CONFIG] TRUSTED_PROXY_IPS/TRUST_PROXY_HOPS is unset; trust proxy is disabled. Behind a reverse proxy, configure it so req.ip and audit IPs are client IPs.');
+  }
+  if (corsConfig.origins.length === 0) {
+    console.warn('[CONFIG] CORS_ORIGINS/CORS_ORIGIN is unset in production; only same-origin requests will be accepted.');
+  }
+  console.warn('[CONFIG] Session store is MemoryStore: single-process only; sessions are lost on restart and not shared. Use a persistent/shared store for multi-instance or restart-persistent sessions.');
+}
+if (backgroundWorkEnabled) {
+  console.warn('[CONFIG] Background work is enabled. The worker/scheduler are process-local; run exactly one app instance to avoid duplicate workers/processing.');
+}
+
 app.disable('x-powered-by');
 
-app.set('trust proxy', 1);
-
-app.use((_req, res, next) => {
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('X-Frame-Options', 'DENY');
-  res.setHeader('X-XSS-Protection', '1; mode=block');
-  res.setHeader('Referrer-Policy', 'no-referrer');
-  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
-  res.setHeader('Content-Security-Policy', "default-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'");
-  if (isProduction) {
-    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
-  }
-  next();
-});
-
-app.use(cors({
-  origin: corsOrigin,
-  credentials: true,
-}));
+applyTrustProxy(app, proxyConfig);
+app.use(createRequestContext());
+app.use(createSecurityHeaders(isProduction));
+app.use(createCorsMiddleware(corsConfig));
 
 // Webhook routes need raw body for signature verification.
 app.use('/api/webhooks', express.raw({ type: 'application/json', limit: '1mb' }));
@@ -94,26 +82,12 @@ app.use(express.json({ limit: '1mb' }));
 // Debug: log authenticated requests (stabilizes server on Windows)
 app.use((req, res, next) => {
   if (req.path.startsWith('/api/dashboard') || req.path.startsWith('/api/users') || req.path.startsWith('/api/recipients') || req.path.startsWith('/api/tags') || req.path.startsWith('/api/messages') || req.path.startsWith('/api/campaigns') || req.path.startsWith('/api/backups') || req.path.startsWith('/api/settings') || req.path.startsWith('/api/whatsapp') || req.path.startsWith('/api/auth')) {
-    console.log('[REQ]', req.method, req.path);
+    console.log('[REQ]', req.requestId, req.method, req.path);
   }
   next();
 });
 
-app.use(
-  session({
-    name: 'connect.sid',
-    secret: sessionSecret,
-    resave: false,
-    saveUninitialized: false,
-    rolling: true,
-    cookie: {
-      httpOnly: true,
-      sameSite: 'strict',
-      secure: isProduction,
-      maxAge: sessionMaxAgeMs,
-    },
-  })
-);
+app.use(createSessionMiddleware(sessionConfig));
 
 // Phase 4.4 — restore admission guard for every API route: while a database
 // restore owns the SQLite file, all requests except GET /api/health (and
@@ -121,6 +95,8 @@ app.use(
 // RESTORE_IN_PROGRESS, and every admitted request is tracked so the restore
 // can drain writers admitted before the guard flipped.
 app.use(restoreGuardMiddleware);
+
+app.use(createSessionLifecycleMiddleware(sessionConfig));
 
 app.get('/api/health', (req, res) => {
   res.json({ success: true, data: { status: 'ok', timestamp: new Date().toISOString() } });
@@ -145,17 +121,8 @@ app.use('/api/safety', safetyRoutes);
 app.use('/api/users', usersRoutes);
 app.use('/api/audit', auditRoutes);
 
-app.use((error: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
-  if (error instanceof SyntaxError && 'body' in (error as object)) {
-    res.status(400).json({ success: false, error: { code: 'INVALID_JSON', message: 'Request body contains invalid JSON' } });
-    return;
-  }
-  if ((error as { type?: string })?.type === 'entity.too.large') {
-    res.status(413).json({ success: false, error: { code: 'PAYLOAD_TOO_LARGE', message: 'Request body is too large' } });
-    return;
-  }
-  next(error);
-});
+app.use(createNotFoundHandler());
+app.use(createErrorHandler());
 
 export const worker = new ExecutionQueueWorker({ prisma, pollIntervalMs: Number(process.env.WORKER_POLL_INTERVAL_MS) || 5000 });
 
