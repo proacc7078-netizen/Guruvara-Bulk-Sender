@@ -200,6 +200,14 @@ export function validateManifest(raw: unknown): ManifestValidationResult {
       files: validatedFiles,
     },
     archiveFileName: candidate.archiveFileName as string,
+    archiveFormat:
+      candidate.archiveFormat === 'PLAINTEXT' || candidate.archiveFormat === 'ENCRYPTED'
+        ? candidate.archiveFormat
+        : undefined,
+    encryptionKeyId:
+      typeof candidate.encryptionKeyId === 'string' && candidate.encryptionKeyId.length > 0
+        ? candidate.encryptionKeyId
+        : null,
     archiveSizeBytes: typeof candidate.archiveSizeBytes === 'number' ? candidate.archiveSizeBytes : undefined,
     archiveSha256: isSha256(candidate.archiveSha256) ? (candidate.archiveSha256 as string) : undefined,
   };

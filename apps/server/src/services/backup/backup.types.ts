@@ -97,6 +97,10 @@ export interface BackupManifest {
     files: BackupMediaFileEntry[];
   };
   archiveFileName: string;
+  /** Whether the archive is stored encrypted at rest. */
+  archiveFormat?: 'PLAINTEXT' | 'ENCRYPTED';
+  /** Key id used to encrypt the archive (null/undefined for plaintext). */
+  encryptionKeyId?: string | null;
   /** Filled in on the sidecar copy only (an archive cannot contain its own size). */
   archiveSizeBytes?: number;
   archiveSha256?: string;

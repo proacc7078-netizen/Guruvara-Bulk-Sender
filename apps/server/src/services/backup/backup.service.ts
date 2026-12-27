@@ -34,6 +34,7 @@ import {
   toSqlitePathLiteral,
 } from './backup.paths';
 import { checkManifestSafety, isSqliteBuffer, validateManifest } from './backup.validation';
+import { inspectEncryptedArchive, encryptBackupArchive, decryptBackupArchive, loadBackupEncryptionConfig } from './backupEncryption';
 import {
   beginRestore,
   enterRestoringPhase,
@@ -215,6 +216,8 @@ export interface BackupServiceOptions {
 export interface RestoreBackupOptions {
   /** Explicit confirmation; a restore without it is rejected. */
   confirmed: boolean;
+  /** Allow restoring a legacy unencrypted (plaintext) backup. */
+  allowLegacyUnencrypted?: boolean;
   audit?: BackupAuditContext;
 }
 
@@ -539,6 +542,10 @@ export class BackupService {
 
     let stagingDir: string | null = null;
     try {
+      // Validate/prepare keys before creating any staging area so a missing or
+      // unreadable key cannot leave plaintext behind, and release the lock in
+      // finally even when key loading fails.
+      const encryptionConfig = loadBackupEncryptionConfig();
       stagingDir = safeMkdtemp(`${BACKUP_STAGING_PREFIX}${backupId}-`, directory);
       const databaseStagePath = path.join(stagingDir, BACKUP_DATABASE_DIR, BACKUP_DATABASE_FILE);
       const databaseSnapshot = await this.snapshotDatabase(databaseStagePath);
@@ -572,6 +579,8 @@ export class BackupService {
           files: media.files,
         },
         archiveFileName,
+        archiveFormat: 'ENCRYPTED',
+        encryptionKeyId: encryptionConfig.current.keyId,
       };
 
       const safetyIssues = checkManifestSafety(manifest);
@@ -589,21 +598,28 @@ export class BackupService {
       const stagedArchivePath = path.join(stagingDir, archiveFileName);
       const archive = await createArchive({ cwd: stagingDir, archivePath: stagedArchivePath, entries });
 
-      // Publish by rename: the archive appears in the backup directory complete.
+      // Publish by encrypting the staged archive into the backup directory.
       const finalArchivePath = resolveArchivePath(directory, backupId);
-      fs.renameSync(stagedArchivePath, finalArchivePath);
+      const encrypted = encryptBackupArchive({
+        plaintextPath: stagedArchivePath,
+        outputPath: finalArchivePath,
+        backupId,
+        createdAt: createdAt.toISOString(),
+        manifestSha256: archive.sha256,
+        config: encryptionConfig,
+      });
 
       const sidecarManifest: BackupManifest = {
         ...manifest,
-        archiveSizeBytes: archive.sizeBytes,
-        archiveSha256: archive.sha256,
+        archiveSizeBytes: encrypted.sizeBytes,
+        archiveSha256: encrypted.sha256,
       };
       fs.writeFileSync(
         `${finalArchivePath}${BACKUP_METADATA_EXTENSION}`,
         JSON.stringify(sidecarManifest, null, 2),
         'utf8'
       );
-      fs.writeFileSync(`${finalArchivePath}${BACKUP_CHECKSUM_EXTENSION}`, `${archive.sha256}\n`, 'utf8');
+      fs.writeFileSync(`${finalArchivePath}${BACKUP_CHECKSUM_EXTENSION}`, `${encrypted.sha256}\n`, 'utf8');
 
       const summary = await this.readBackupSummary(directory, backupId, archiveFileName);
       if (!summary) {
@@ -661,6 +677,8 @@ export class BackupService {
     let createdAt: string | null = null;
     let manifest: BackupManifest | null = null;
     let listing: ArchiveListingResult | null = null;
+    let decryptedTemp: string | null = null;
+    let archivePathForVerification = archivePath;
 
     try {
       if (!fs.existsSync(archivePath)) {
@@ -668,6 +686,32 @@ export class BackupService {
         return this.finishVerification(id, null, null, errors, warnings, checks, auditContext);
       }
       checks.archivePresent = true;
+
+      const inspection = inspectEncryptedArchive(archivePath);
+      if (inspection.kind === 'incomplete') {
+        errors.push({
+          code: 'BACKUP_ENCRYPTION_INCOMPLETE',
+          message: `Archive is an incomplete encrypted backup: ${inspection.reason}`,
+        });
+        return this.finishVerification(id, null, null, errors, warnings, checks, auditContext);
+      }
+      const encrypted = inspection.kind === 'encrypted';
+      if (encrypted) {
+        try {
+          const cfg = loadBackupEncryptionConfig();
+          decryptedTemp = safeMkdtemp('japa-backup-decrypt-');
+          const decryptedPath = path.join(decryptedTemp, 'decrypted.tar.gz');
+          decryptBackupArchive({ encryptedPath: archivePath, outputPath: decryptedPath, config: cfg });
+          archivePathForVerification = decryptedPath;
+        } catch (error) {
+          if (decryptedTemp) removeDirectoryQuietly(decryptedTemp);
+          errors.push({
+            code: isBackupError(error) ? error.code : 'ARCHIVE_CORRUPTED',
+            message: `Archive could not be decrypted: ${describeError(error)}`,
+          });
+          return this.finishVerification(id, null, null, errors, warnings, checks, auditContext);
+        }
+      }
 
       const checksumPath = `${archivePath}${BACKUP_CHECKSUM_EXTENSION}`;
       if (fs.existsSync(checksumPath)) {
@@ -684,7 +728,7 @@ export class BackupService {
 
       let listingLocal: ArchiveListingResult | null = null;
       try {
-        listingLocal = await listArchive(archivePath);
+        listingLocal = await listArchive(archivePathForVerification);
         checks.archiveReadable = true;
       } catch (error) {
         errors.push({
@@ -708,7 +752,7 @@ export class BackupService {
         errors.push({ code: 'MANIFEST_MISSING', message: 'Backup manifest is missing from the archive' });
       } else {
         checks.manifestPresent = true;
-        const manifestText = await readArchiveManifestText(archivePath);
+        const manifestText = await readArchiveManifestText(archivePathForVerification);
         if (manifestText === null) {
           errors.push({ code: 'MANIFEST_MISSING', message: 'Backup manifest could not be read' });
         } else {
@@ -740,12 +784,13 @@ export class BackupService {
 
     if (listing) {
       try {
-        await this.checkBackupPayloads(id, archivePath, listing, manifest, errors, warnings, checks);
+        await this.checkBackupPayloads(id, archivePathForVerification, listing, manifest, errors, warnings, checks);
       } catch (error) {
         errors.push({ code: 'VERIFY_FAILED', message: describeError(error) });
       }
     }
 
+    if (decryptedTemp) removeDirectoryQuietly(decryptedTemp);
     return this.finishVerification(id, createdAt, manifest, errors, warnings, checks, auditContext);
   }
 
@@ -913,41 +958,70 @@ export class BackupService {
       throw new BackupError('CONFIRMATION_REQUIRED', 'Restore requires explicit confirmation', 400);
     }
 
-    const directory = this.ensureBackupDirectory();
-    const pendingRestore = this.readPendingRestore();
-    if (pendingRestore) {
-      throw new BackupError(
-        'PENDING_RESTORE_DETECTED',
-        'A previous restore did not complete cleanly and must be reviewed before another restore',
-        409,
-        { restoreId: pendingRestore.restoreId, backupId: pendingRestore.backupId }
-      );
-    }
+     const directory = this.ensureBackupDirectory();
+     const pendingRestore = this.readPendingRestore();
+     if (pendingRestore) {
+       throw new BackupError(
+         'PENDING_RESTORE_DETECTED',
+         'A previous restore did not complete cleanly and must be reviewed before another restore',
+         409,
+         { restoreId: pendingRestore.restoreId, backupId: pendingRestore.backupId }
+       );
+     }
 
-    const databaseFile = resolveDatabaseFilePath();
+const databaseFile = resolveDatabaseFilePath();
     if (!databaseFile) {
       throw new BackupError('DATABASE_PATH_UNKNOWN', 'DATABASE_URL does not point to a local SQLite file', 500);
     }
 
-    const release = this.lock.acquire('RESTORE', id);
-    const restoreId = `${id}-${Date.now()}`;
-    let stage = 'validate';
-    let tempRoot: string | null = null;
-    let safetyBackupId: string | null = null;
+     const release = this.lock.acquire('RESTORE', id);
+     const restoreId = `${id}-${Date.now()}`;
+     let stage = 'validate';
+     let tempRoot: string | null = null;
+     let decryptedRestoreTemp: string | null = null;
+     let safetyBackupId: string | null = null;
+     let archivePath = '';
+     let encrypted = false;
 
-    try {
-      // 1–6: verify, validate the archive structure, confirm both payloads
-      const verification = await this.verifyBackup(id, options.audit);
-      const manifest = verification.manifest;
-      if (!verification.valid || !manifest) {
-        throw new BackupError('BACKUP_INVALID', 'Backup failed verification and cannot be restored', 400, {
-          errors: verification.errors.map((entry) => entry.code).slice(0, 5),
-        });
-      }
+     try {
+       archivePath = resolveArchivePath(directory, id);
+       const inspection = inspectEncryptedArchive(archivePath);
+       if (inspection.kind === 'incomplete') {
+         stage = 'validate';
+         throw new BackupError(
+           'BACKUP_ENCRYPTION_INCOMPLETE',
+           `Backup archive is incomplete: ${inspection.reason}`
+         );
+       }
+       encrypted = inspection.kind === 'encrypted';
+       if (!encrypted && options.allowLegacyUnencrypted !== true) {
+         stage = 'legacy-auth';
+         throw new BackupError(
+           'LEGACY_UNENCRYPTED_RESTORE_NOT_ALLOWED',
+           'Restoring an unencrypted legacy backup requires explicit opt-in (allowLegacyUnencrypted: true)',
+           403
+         );
+       }
 
-      stage = 'extract';
-      tempRoot = safeMkdtemp(`${BACKUP_RESTORE_TMP_PREFIX}${id}-`);
-      await extractArchiveSafely(resolveArchivePath(directory, id), tempRoot);
+       // 1–6: verify, validate the archive structure, confirm both payloads
+       const verification = await this.verifyBackup(id, options.audit);
+       const manifest = verification.manifest;
+       if (!verification.valid || !manifest) {
+         throw new BackupError('BACKUP_INVALID', 'Backup failed verification and cannot be restored', 400, {
+           errors: verification.errors.map((entry) => entry.code).slice(0, 5),
+         });
+       }
+
+       stage = 'extract';
+       tempRoot = safeMkdtemp(`${BACKUP_RESTORE_TMP_PREFIX}${id}-`);
+       let restoreArchivePath = archivePath;
+       if (encrypted) {
+         const cfg = loadBackupEncryptionConfig();
+         decryptedRestoreTemp = safeMkdtemp('japa-backup-restore-decrypt-');
+         restoreArchivePath = path.join(decryptedRestoreTemp, 'decrypted.tar.gz');
+         decryptBackupArchive({ encryptedPath: archivePath, outputPath: restoreArchivePath, config: cfg });
+       }
+       await extractArchiveSafely(restoreArchivePath, tempRoot);
 
       const extractedDatabase = assertInside(
         tempRoot,
@@ -1067,10 +1141,11 @@ export class BackupService {
       });
       if (isBackupError(error)) throw error;
       throw new BackupError('RESTORE_FAILED', `Restore failed: ${describeError(error)}`, 500, { stage });
-    } finally {
-      if (tempRoot) removeDirectoryQuietly(tempRoot);
-      release();
-    }
+     } finally {
+       if (tempRoot) removeDirectoryQuietly(tempRoot);
+       if (decryptedRestoreTemp) removeDirectoryQuietly(decryptedRestoreTemp);
+       release();
+     }
   }
 
   /**
