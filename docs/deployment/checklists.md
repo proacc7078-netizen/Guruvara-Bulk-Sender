@@ -13,16 +13,21 @@ Full template: [`production.env.example`](production.env.example).
 
 - [ ] `NODE_ENV=production` — **the single most important value.** Unset means
       `cookie.secure=false` **and no HSTS**
-- [ ] `HOST=127.0.0.1` — unset leaves Express listening on **all interfaces**
+- [ ] `HOST=127.0.0.1` — in production an unset HOST also defaults to loopback,
+      but set it explicitly. Development without HOST binds all interfaces
 - [ ] `PORT=3000` — must match the proxy's upstream
 - [ ] `DATABASE_URL` — **absolute** `file:` path; parent directory exists and is
       writable
 - [ ] `SESSION_SECRET` — ≥ 32 characters, high entropy, unique per deployment.
-      The process **throws at startup** if absent/short in production
-- [ ] `CORS_ORIGIN=https://<your-host>` — the shipped default
-      `http://localhost:5173` makes every browser API call fail CORS
+      Weak/default values and absent secrets make production **throw at startup**.
+      Set `SESSION_SECRET_PREVIOUS` only while rotating, then remove it
+- [ ] `CORS_ORIGINS=https://<your-host>[,<more-origin>]` — preferred allowlist;
+      the legacy `CORS_ORIGIN` is still supported but loses if both are set.
+      Production with neither allows same-origin requests only. `http://localhost:5173`
+      makes every browser API call fail CORS
 - [ ] `BACKUP_DIR` — absolute, outside the application tree
 - [ ] `BACKUP_SCHEDULE_ENABLED=true` — default is `false` and fails silently
+- [ ] `BACKUP_ENCRYPTION_MASTER_KEY` or `BACKUP_ENCRYPTION_MASTER_KEY_FILE` — 32-byte base64/hex key, required for encrypted backups; prefer `_FILE` with service-account-only permissions; missing key fails closed
 
 ### Required for the features you actually use
 
@@ -42,9 +47,13 @@ Full template: [`production.env.example`](production.env.example).
 
 ### Optional tuning (defaults are reasonable)
 
-- [ ] `SESSION_MAX_AGE_MS` (default 24 h)
+- [ ] `SESSION_IDLE_TIMEOUT_MS` (default 30 min) and `SESSION_MAX_AGE_MS`
+      (default 24 h); idle must be less than absolute. Password changes revoke
+      all other sessions via a password fingerprint
 - [ ] `LOGIN_MAX_ATTEMPTS` / `LOGIN_WINDOW_MS` / `LOGIN_LOCKOUT_MS`
       (5 / 15 min / 15 min)
+- [ ] `BACKGROUND_WORK_ENABLED=true` only if background campaign processing/
+      delivery is intended; `false` is an inspection-only HTTP server
 - [ ] `SCHEDULER_POLL_INTERVAL_MS` (60 s), `SCHEDULER_BATCH_SIZE` (25)
 - [ ] `WORKER_POLL_INTERVAL_MS` (5 s)
 - [ ] `WHATSAPP_MAX_RETRIES` (3)
@@ -56,7 +65,8 @@ Full template: [`production.env.example`](production.env.example).
 | Variable | Falls back to | Symptom if unset |
 |---|---|---|
 | `NODE_ENV` | development | Insecure cookies, no HSTS |
-| `CORS_ORIGIN` | `http://localhost:5173` | Every browser API call rejected |
+| `CORS_ORIGINS` (preferred) / `CORS_ORIGIN` (legacy) | dev localhost:5173, production same-origin only | Browser API calls rejected or cross-origin blocked |
+| `TRUSTED_PROXY_IPS` / `TRUST_PROXY_HOPS` | trust proxy disabled | `req.ip`/audit IPs may be the proxy IP behind a proxy |
 | `WHATSAPP_OPENWA_BASE_URL` | `http://localhost:2785` | Sends to the wrong host |
 | `SESSION_SECRET` (dev only) | random per boot | Sessions die on every restart |
 | `MEDIA_PUBLIC_BASE_URL` | `''` | Images silently missing from messages |
@@ -69,11 +79,16 @@ Full template: [`production.env.example`](production.env.example).
 ### Runtime / network
 
 - [ ] `NODE_ENV=production`
-- [ ] `HOST=127.0.0.1` — the Express port is **not** publicly reachable
+- [ ] `HOST=127.0.0.1` — the Express port is **not** publicly reachable;
+      production without HOST also defaults to loopback
 - [ ] Firewall: only 80/443 open; **3000 is loopback-only**
 - [ ] HTTPS terminated at the reverse proxy
 - [ ] `X-Forwarded-Proto` sent by the proxy (verified by a successful login)
-- [ ] `CORS_ORIGIN` is the production origin
+- [ ] Set exactly one of `TRUSTED_PROXY_IPS` or `TRUST_PROXY_HOPS` so the
+      proxy is trusted; otherwise leave both unset (trust proxy disabled) and
+      expect `req.ip`/audit IPs to be the proxy address
+- [ ] `CORS_ORIGINS` is the production origin allowlist (legacy `CORS_ORIGIN`
+      also works if `CORS_ORIGINS` is unset)
 - [ ] HSTS is emitted (when `NODE_ENV=production`) — confirm HTTPS works
       **before** relying on it, since HSTS can lock out plain HTTP for up to a
       year
@@ -83,9 +98,13 @@ Full template: [`production.env.example`](production.env.example).
 - [ ] `HttpOnly` ✅
 - [ ] `Secure` ✅ (only when `NODE_ENV=production`)
 - [ ] `SameSite=Strict` ✅ — requires SPA and API on the **same origin**
-- [ ] `SESSION_SECRET` unique, ≥ 32 chars, high entropy, never committed
+- [ ] `SESSION_SECRET` unique, ≥ 32 chars, high entropy, never committed;
+      `SESSION_SECRET_PREVIOUS` only during rotation
+- [ ] `SESSION_IDLE_TIMEOUT_MS` / `SESSION_MAX_AGE_MS` set within policy; idle
+      < absolute; password changes revoke other sessions
 - [ ] Accepts that **MemoryStore** forces a single process and loses sessions
-      on restart
+      on restart; the background worker/scheduler are also process-local, so
+      run exactly one instance
 
 ### Secrets
 
@@ -96,6 +115,15 @@ Full template: [`production.env.example`](production.env.example).
 - [ ] Logs contain **no** tokens, passwords or `SESSION_SECRET`
 - [ ] `.env` is git-ignored and never committed
 - [ ] Real values never pasted into tickets, chat or screenshots
+
+### Backup encryption and key custody
+
+- [ ] `BACKUP_ENCRYPTION_MASTER_KEY` or `BACKUP_ENCRYPTION_MASTER_KEY_FILE` is set to a 32-byte base64/hex key; backups verify successfully
+- [ ] The key file is readable only by the service account (Windows ACL / POSIX `chmod 600` and owner); it is not in `BACKUP_DIR`, the app tree, Git, tickets, or logs
+- [ ] A tested offline recovery copy exists under the organisation's key procedure; losing the current key makes encrypted backups unrecoverable
+- [ ] Rotation procedure is tested with a non-production backup: set the retired key as `BACKUP_ENCRYPTION_MASTER_KEY_PREVIOUS(_FILE)`, re-encrypt or retire old backups, then remove the previous key
+- [ ] The previous key is removed only after every backup that needs it has been re-encrypted or retired
+- [ ] No backup master key appears in logs, crash dumps, or the audit metadata
 
 ### Filesystem
 
@@ -206,9 +234,11 @@ transforming the body breaks HMAC verification; see
 Do not launch until **every** box above is ticked and:
 
 - [ ] Production `.env` passes the **full preflight table**
-      (`runbook-deploy.md` step 5a) — `NODE_ENV=production`, `HOST=127.0.0.1`,
-      `CORS_ORIGIN` = exact origin, absolute external `DATABASE_URL` and
-      `BACKUP_DIR`, `BACKUP_SCHEDULE_ENABLED=true`, `SQLITE_JOURNAL_MODE=delete`
+(`runbook-deploy.md` step 5a) — `NODE_ENV=production`, `HOST=127.0.0.1`,
+       `CORS_ORIGINS` = exact origin(s), absolute external `DATABASE_URL` and
+       `BACKUP_DIR`, `BACKUP_SCHEDULE_ENABLED=true`, `SQLITE_JOURNAL_MODE=delete`,
+       `BACKUP_ENCRYPTION_MASTER_KEY(_FILE)`, `BACKGROUND_WORK_ENABLED` set to
+       the intended mode, and exactly one proxy trust setting if behind a reverse proxy
 - [ ] Database safety gate (`runbook-deploy.md` §6a) — all 6 checks pass
 - [ ] Backup safety gate (`runbook-deploy.md` §18a) — all 9 checks pass
 - [ ] The final pre-launch order (`runbook-deploy.md` §H2) has been followed in

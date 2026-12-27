@@ -40,17 +40,23 @@ A local-first web dashboard for managing recipients, creating messaging campaign
 
 ## Security and sessions
 
-The server uses HTTP-only, SameSite-strict session cookies, a configurable session lifetime, Argon2 password hashing, login attempt throttling, audit logging, security response headers, and configurable CORS. Set a unique `SESSION_SECRET` of at least 32 characters in production. The development server generates a temporary secret when none is configured.
+The server uses HTTP-only, SameSite-strict session cookies, Argon2 password hashing, login attempt throttling, audit logging, security response headers (including CSP and HSTS in production), and configurable CORS. Sessions have a 30-minute idle and 24-hour absolute lifetime by default; changing the password revokes all other sessions via a password fingerprint, and `SESSION_SECRET_PREVIOUS` supports secret rotation. Set a unique `SESSION_SECRET` of at least 32 characters in production (weak/default values are rejected at startup). The development server generates a temporary secret when none is configured.
 
-The session store is currently **memory-based** (express-session default). Sessions are therefore **lost on server restart** and are **not shared between server processes**. Production deployment should use an appropriate persistent/shared session store (e.g. Redis, PostgreSQL) if multiple server instances are introduced.
+Behind a reverse proxy, set exactly one of `TRUSTED_PROXY_IPS` or `TRUST_PROXY_HOPS` so `req.ip` and audit IPs are client IPs; trust proxy is disabled by default. `CORS_ORIGINS` is a comma-separated allowlist and takes precedence over the legacy `CORS_ORIGIN`; production with neither allows same-origin requests only. The server also emits request IDs and JSON 404/500 responses. In production, an unset `HOST` binds `127.0.0.1`; development without `HOST` binds all interfaces.
+
+The session store is currently **memory-based** (express-session default). Sessions are therefore **lost on server restart** and are **not shared between server processes**, and the in-process scheduler/worker are process-local. Production deployment should use an appropriate persistent/shared session store (e.g. Redis, PostgreSQL) and exactly one app instance if multiple instances are introduced.
 
 ### Security-related environment variables
 
 Security behavior is controlled via the following environment variables (see `.env.example` for full list):
 
-- `SESSION_SECRET` — session signing secret (at least 32 characters)
-- `SESSION_MAX_AGE_MS` — session lifetime in milliseconds
-- `CORS_ORIGIN` — allowed browser origin for authenticated requests
+- `SESSION_SECRET` — session signing secret (at least 32 characters; weak/default values rejected in production)
+- `SESSION_SECRET_PREVIOUS` — optional previous signing secret while rotating
+- `SESSION_IDLE_TIMEOUT_MS` — idle session lifetime (default 30 min)
+- `SESSION_MAX_AGE_MS` — absolute session lifetime (default 24 h; idle must be less)
+- `CORS_ORIGINS` — comma-separated allowed browser origins (takes precedence over the legacy `CORS_ORIGIN`)
+- `CORS_ORIGIN` — legacy single-origin allowlist fallback
+- `TRUSTED_PROXY_IPS` or `TRUST_PROXY_HOPS` — set exactly one when behind a trusted proxy; trust proxy is disabled by default
 - `LOGIN_MAX_ATTEMPTS` — failed login attempts before lockout
 - `LOGIN_WINDOW_MS` — time window for login attempt counting
 - `LOGIN_LOCKOUT_MS` — duration of lockout after exceeding max attempts

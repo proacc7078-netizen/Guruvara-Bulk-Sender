@@ -48,7 +48,9 @@
 - Live DB integrity, migration replay, restore/rollback, backup verification not performed.
 - Recovery-final schema issue: `20260919000000_execution_foundation/migration.sql:5` `"scheduleId" TEXT UNIQUE` vs schema `scheduleId String?` + `@@index([scheduleId])`; no later migration drops constraint.
 - Recovery-final `campaignExecution.util.ts` `markExecutionRunning` still `PAUSED -> RUNNING` only (canonical supports `PENDING -> RUNNING`/`PAUSED -> RUNNING`); `executionQueueWorker` selects only `RUNNING` parent — P1 follow-up.
+- Correction (10B.3I): that P1 follow-up is remediated. `markExecutionRunning` now handles `PENDING -> RUNNING` (and `PAUSED -> RUNNING`); the worker selects due `RUNNING`+`PENDING` parents and calls `ensureExecutionRunning` before claim/send. See `PHASE_10B_3_P1_REMEDIATION.md` section 9 and `pendingExecutionLifecycle.integration.test.ts` (7/7).
 - Recovery-final routes missing roles on create/rerun/cancel; `allowRepeatExecution` not mounted — P1 follow-up.
+- Correction (10B.3I): those routes now have `requireRole` guards and `allowRepeatExecution` is mounted; see `PHASE_10B_3_P1_REMEDIATION.md` section 4 and the non-mutation harness (23/23).
 - RAR content not inspected (no `7z`/`unrar`/`rar`).
 - Secret ownership/production status and WhatsApp credential status unknown.
 - Push status of canonical/recovery branches not verified.
