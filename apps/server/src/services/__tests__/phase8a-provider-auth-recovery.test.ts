@@ -5,12 +5,13 @@
  * internal audit boundary on resetProviderState(). Isolated temp SQLite +
  * fake adapter; WHATSAPP_PROVIDER=none for fail-closed isolation.
  */
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { PrismaClient } from '@prisma/client';
+import { passwordFingerprint } from '../../config/session.config';
 import type { WhatsAppVerificationResult } from '../whatsapp/types';
 
 type SafetyModule = typeof import('../../controllers/safety.controller');
@@ -87,6 +88,7 @@ describe('Phase 8A — Provider Authentication Recovery', () => {
     }
     process.env.DATABASE_URL = databaseUrl;
     process.env.WHATSAPP_PROVIDER = 'none';
+    vi.resetModules();
 
     execFileSync(
       process.execPath,
@@ -134,7 +136,7 @@ describe('Phase 8A — Provider Authentication Recovery', () => {
 
   it('1 ADMIN + confirm + verified: clears auth block, audits CLEARED', async () => {
     const adminId = await seedAdmin();
-    const req: any = { body: { confirm: true }, session: { userId: adminId }, ip: '127.0.0.1' };
+    const req: any = { body: { confirm: true }, session: { userId: adminId, passwordFingerprint: passwordFingerprint('unused') }, ip: '127.0.0.1' };
     const res = mockRes();
 
     await safety.clearProviderAuthBlock(req, res);
@@ -153,7 +155,7 @@ describe('Phase 8A — Provider Authentication Recovery', () => {
   it('2 ADMIN + confirm + AUTH_FAILED: does NOT clear, audits REJECTED', async () => {
     const adminId = await seedAdmin();
     verifyResult = { verified: false, reason: 'AUTH_FAILED', message: 'unauthorized', httpStatus: 401 };
-    const req: any = { body: { confirm: true }, session: { userId: adminId }, ip: '127.0.0.1' };
+    const req: any = { body: { confirm: true }, session: { userId: adminId, passwordFingerprint: passwordFingerprint('unused') }, ip: '127.0.0.1' };
     const res = mockRes();
 
     await safety.clearProviderAuthBlock(req, res);
@@ -172,7 +174,7 @@ describe('Phase 8A — Provider Authentication Recovery', () => {
   it('3 ADMIN + confirm + NOT_CONFIGURED: does NOT clear, fail closed', async () => {
     const adminId = await seedAdmin();
     verifyResult = { verified: false, reason: 'NOT_CONFIGURED', message: 'not configured' };
-    const req: any = { body: { confirm: true }, session: { userId: adminId }, ip: '127.0.0.1' };
+    const req: any = { body: { confirm: true }, session: { userId: adminId, passwordFingerprint: passwordFingerprint('unused') }, ip: '127.0.0.1' };
     const res = mockRes();
 
     await safety.clearProviderAuthBlock(req, res);
@@ -188,7 +190,7 @@ describe('Phase 8A — Provider Authentication Recovery', () => {
   it('4 ADMIN + confirm + NETWORK_ERROR: does NOT clear, fail closed', async () => {
     const adminId = await seedAdmin();
     verifyResult = { verified: false, reason: 'NETWORK_ERROR', message: 'network error' };
-    const req: any = { body: { confirm: true }, session: { userId: adminId }, ip: '127.0.0.1' };
+    const req: any = { body: { confirm: true }, session: { userId: adminId, passwordFingerprint: passwordFingerprint('unused') }, ip: '127.0.0.1' };
     const res = mockRes();
 
     await safety.clearProviderAuthBlock(req, res);
@@ -200,7 +202,7 @@ describe('Phase 8A — Provider Authentication Recovery', () => {
 
   it('5 No confirm: 400 CONFIRMATION_REQUIRED', async () => {
     const adminId = await seedAdmin();
-    const req: any = { body: {}, session: { userId: adminId }, ip: '127.0.0.1' };
+    const req: any = { body: {}, session: { userId: adminId, passwordFingerprint: passwordFingerprint('unused') }, ip: '127.0.0.1' };
     const res = mockRes();
 
     await safety.clearProviderAuthBlock(req, res);
@@ -214,7 +216,7 @@ describe('Phase 8A — Provider Authentication Recovery', () => {
 
   it('6 PRO role: 403 FORBIDDEN', async () => {
     const proId = await seedPro();
-    const req: any = { body: { confirm: true }, session: { userId: proId }, ip: '127.0.0.1' };
+    const req: any = { body: { confirm: true }, session: { userId: proId, passwordFingerprint: passwordFingerprint('unused') }, ip: '127.0.0.1' };
     const res = mockRes();
 
     await safety.clearProviderAuthBlock(req, res);
@@ -239,7 +241,7 @@ describe('Phase 8A — Provider Authentication Recovery', () => {
   it('8 No auth block: 200 "No auth block to clear", no verification needed', async () => {
     const adminId = await seedAdmin();
     await prisma.providerState.update({ where: { id: 'singleton' }, data: { providerAuthFailed: false } });
-    const req: any = { body: { confirm: true }, session: { userId: adminId }, ip: '127.0.0.1' };
+    const req: any = { body: { confirm: true }, session: { userId: adminId, passwordFingerprint: passwordFingerprint('unused') }, ip: '127.0.0.1' };
     const res = mockRes();
 
     await safety.clearProviderAuthBlock(req, res);
@@ -252,7 +254,7 @@ describe('Phase 8A — Provider Authentication Recovery', () => {
   it('9 Adapter without verifyConnection: 409 VERIFY_NOT_SUPPORTED', async () => {
     const adminId = await seedAdmin();
     registry.getAdapter = () => ({ getStatus: async () => 'DISCONNECTED' } as any);
-    const req: any = { body: { confirm: true }, session: { userId: adminId }, ip: '127.0.0.1' };
+    const req: any = { body: { confirm: true }, session: { userId: adminId, passwordFingerprint: passwordFingerprint('unused') }, ip: '127.0.0.1' };
     const res = mockRes();
 
     await safety.clearProviderAuthBlock(req, res);
@@ -279,7 +281,7 @@ describe('Phase 8A — Provider Authentication Recovery', () => {
         breakerOpenedAt: new Date(),
       },
     });
-    const req: any = { body: { confirm: true }, session: { userId: adminId }, ip: '127.0.0.1' };
+    const req: any = { body: { confirm: true }, session: { userId: adminId, passwordFingerprint: passwordFingerprint('unused') }, ip: '127.0.0.1' };
     const res = mockRes();
 
     await safety.clearProviderAuthBlock(req, res);
@@ -294,13 +296,13 @@ describe('Phase 8A — Provider Authentication Recovery', () => {
 
   it('12 Idempotent: second clear returns "No auth block to clear"', async () => {
     const adminId = await seedAdmin();
-    const req1: any = { body: { confirm: true }, session: { userId: adminId }, ip: '127.0.0.1' };
+    const req1: any = { body: { confirm: true }, session: { userId: adminId, passwordFingerprint: passwordFingerprint('unused') }, ip: '127.0.0.1' };
     const res1 = mockRes();
     await safety.clearProviderAuthBlock(req1, res1);
     expect(res1.statusCode).toBe(200);
     expect(res1.body.data.cleared).toBe(true);
 
-    const req2: any = { body: { confirm: true }, session: { userId: adminId }, ip: '127.0.0.1' };
+    const req2: any = { body: { confirm: true }, session: { userId: adminId, passwordFingerprint: passwordFingerprint('unused') }, ip: '127.0.0.1' };
     const res2 = mockRes();
     await safety.clearProviderAuthBlock(req2, res2);
     expect(res2.statusCode).toBe(200);

@@ -11,24 +11,42 @@
  * Run from the repository root:
  *   npx vitest run apps/server/src/controllers/__tests__/campaignExecution.http.test.ts
  */
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createServer } from 'node:http';
 import { execFileSync } from 'node:child_process';
-import { rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import express from 'express';
-import { PrismaClient } from '@prisma/client';
+import type { PrismaClient } from '@prisma/client';
 
 // Force the global Prisma singleton (config/db.ts) to point at the temp DB
 // before importing the controller/routes, since they import that singleton.
+// vi.hoisted runs before imports; the mock supplies an explicit temp client so
+// no test can accidentally resolve to the protected databases.
+const setup = vi.hoisted(() => {
+  const tempRoot = (process.env.TMP || process.env.TEMP || process.env.TMPDIR || '/tmp').replace(/\\/g, '/');
+  const databasePath = `${tempRoot}/campaign-exec-http-test-${process.pid}-${Date.now()}.db`;
+  const databaseUrl = `file:${databasePath}`;
+  process.env.DATABASE_URL = databaseUrl;
+  process.env.WHATSAPP_PROVIDER = 'none';
+  process.env.BACKUP_ENCRYPTION_MASTER_KEY = 'test-backup-encryption-key-0123456789abcdef';
+  return { databasePath, databaseUrl };
+});
+
+vi.mock('../../config/db', async () => {
+  const { PrismaClient } = await import('@prisma/client');
+  const prisma = new PrismaClient({
+    datasources: { db: { url: setup.databaseUrl } },
+  });
+  return { prisma };
+});
+
 const testDirectory = __dirname;
 const repoRoot = path.resolve(testDirectory, '..', '..', '..', '..', '..');
-const databasePath = path.join(tmpdir(), `campaign-exec-http-test-${process.pid}-${Date.now()}.db`);
-const databaseUrl = `file:${databasePath.replace(/\\/g, '/')}`;
-
-process.env.DATABASE_URL = databaseUrl;
-process.env.WHATSAPP_PROVIDER = 'none';
+const databasePath = setup.databasePath;
+const databaseUrl = setup.databaseUrl;
 
 // Mock auth middleware before importing routes, so route registration uses the
 // mock. The mock reads x-test-* headers to simulate auth/role scenarios.
@@ -52,6 +70,13 @@ vi.mock('../../middleware/auth.middleware', () => ({
     return next();
   },
   denyUnlessAdmin: async (req: any, res: any) => true,
+}));
+
+vi.mock('../../services/backup/backup.activity', () => ({
+  activityBackup: {
+    beforeExecution: vi.fn(async () => ({ ok: true, backupId: 'test-backup' })),
+    schedule: vi.fn(),
+  },
 }));
 
 import campaignsRoutes from '../../routes/campaigns.routes';
@@ -133,9 +158,54 @@ async function resetDatabase(): Promise<void> {
   await prisma.campaignExecutionRecipient.deleteMany({});
   await prisma.campaignExecution.deleteMany({});
   await prisma.campaign.deleteMany({});
+  await prisma.media.deleteMany({});
+  await prisma.message.deleteMany({});
   await prisma.recipient.deleteMany({});
   await prisma.providerState.deleteMany({});
   await prisma.auditLog.deleteMany({});
+  await prisma.tag.deleteMany({});
+  await prisma.loginAttempt.deleteMany({});
+}
+
+const protectedDatabases = [
+  path.resolve(repoRoot, 'prisma/data/japa.db'),
+  path.resolve(repoRoot, 'prisma/data/japa-before-phase1-20261210-221225.db'),
+] as const;
+
+const protectedHashes = new Map<string, string>();
+
+function sha256File(filePath: string): string {
+  return createHash('sha256').update(readFileSync(filePath)).digest('hex');
+}
+
+function verifyProtectedDatabases(): void {
+  for (const database of protectedDatabases) {
+    protectedHashes.set(database, sha256File(database).toLowerCase());
+  }
+}
+
+function assertProtectedDatabasesUnchanged(): void {
+  for (const database of protectedDatabases) {
+    if (sha256File(database).toLowerCase() !== protectedHashes.get(database)) {
+      throw new Error(`Protected database changed during the test: ${database}`);
+    }
+  }
+}
+
+async function assertActualDatasource(client: PrismaClient, expectedPath: string): Promise<void> {
+  const rows = await client.$queryRaw<Array<{ name: string; file: string }>>`PRAGMA database_list`;
+  const main = rows.find((row) => row.name === 'main');
+  if (!main?.file) throw new Error('Unable to determine the actual Prisma datasource path from PRAGMA database_list');
+  const actualPath = path.resolve(main.file);
+  const expectedResolvedPath = path.resolve(expectedPath);
+  if (actualPath.toLowerCase() !== expectedResolvedPath.toLowerCase()) {
+    throw new Error(`Refusing to run: Prisma datasource is ${actualPath}, expected ${expectedResolvedPath}`);
+  }
+  for (const row of rows) {
+    if (row.file && protectedDatabases.some((protectedPath) => row.file.toLowerCase().includes(protectedPath.toLowerCase()))) {
+      throw new Error(`Refusing to run: datasource references protected database ${row.file}`);
+    }
+  }
 }
 
 let sequence = 0;
@@ -174,7 +244,7 @@ async function createCampaignWithExecution(
   const schedule = await prisma.campaignSchedule.create({
     data: {
       campaignId: campaign.id,
-      scheduledAt: new Date('2026-12-25T10:00:00+05:30'),
+      scheduledAt: new Date('2026-12-30T10:00:00+05:30'),
       timezone: 'Asia/Kolkata',
       status: 'SCHEDULED',
     },
@@ -185,7 +255,7 @@ async function createCampaignWithExecution(
       campaignId: campaign.id,
       scheduleId: schedule.id,
       status: executionStatus,
-      scheduledAt: new Date('2026-12-25T10:00:00+05:30'),
+      scheduledAt: new Date('2026-12-30T10:00:00+05:30'),
       startedAt,
       messageBody: 'HTTP test body',
       messageId: message.id,
@@ -209,9 +279,11 @@ async function createCampaignWithExecution(
 }
 
 beforeAll(async () => {
-  if (!databasePath.startsWith(tmpdir())) {
+  const tempRoot = path.resolve(tmpdir()).replace(/\\/g, '/');
+  if (!databasePath.startsWith(tempRoot + '/')) {
     throw new Error(`Refusing to run against a non-temporary database path: ${databasePath}`);
   }
+  verifyProtectedDatabases();
 
   execFileSync(
     process.execPath,
@@ -227,6 +299,8 @@ beforeAll(async () => {
     { cwd: repoRoot, env: { ...process.env, DATABASE_URL: databaseUrl }, stdio: 'inherit' },
   );
 
+  await assertActualDatasource(prisma, databasePath);
+
   const app = express();
   app.use(express.json({ limit: '1mb' }));
   app.use('/api/campaigns', campaignsRoutes);
@@ -241,15 +315,28 @@ beforeAll(async () => {
 
 beforeEach(async () => {
   await resetDatabase();
+  assertProtectedDatabasesUnchanged();
   verifyBehavior = 'verified';
   await clearGlobalStop();
+  // Seed the test user that the mocked auth middleware sets as session userId.
+  // The campaignSafety controller performs DB-based auth (requireAdminOrPro /
+  // denyUnlessAdmin), so this user must exist for pause/resume to authorize.
+  await prisma.user.delete({ where: { email: 'test-user@test.local' } }).catch(() => {});
+  await prisma.user.create({
+    data: { id: 'test-user', email: 'test-user@test.local', password: 'unused', role: 'ADMIN' },
+  });
   if (isRestoreActive()) {
     // release any leaked restore guard between tests
   }
 });
 
+afterEach(async () => {
+  assertProtectedDatabasesUnchanged();
+});
+
 afterAll(async () => {
   whatsappProviderRegistry.getAdapter = originalGetAdapter;
+  assertProtectedDatabasesUnchanged();
   if (server) {
     server.close();
   }
@@ -268,18 +355,18 @@ afterAll(async () => {
 });
 
 describe('Campaign execution operational controls — HTTP', () => {
-  describe('POST /:id/execution/pause', () => {
+  describe('POST /:id/execution/:executionId/pause', () => {
     it('pauses a RUNNING execution (ADMIN)', async () => {
       const { campaign, execution } = await createCampaignWithExecution(['PENDING'], 'READY', 'RUNNING');
 
       const res = await httpRequest(
         'POST',
-        `${baseUrl}/api/campaigns/${campaign.id}/execution/pause`,
+        `${baseUrl}/api/campaigns/${campaign.id}/execution/${execution.id}/pause`,
         { 'x-test-user-role': 'ADMIN' },
       );
 
       expect(res.statusCode).toBe(200);
-      expect(res.body.data.execution.status).toBe('PAUSED');
+      expect(res.body.data.status).toBe('PAUSED');
 
       const updated = await prisma.campaignExecution.findUnique({ where: { id: execution.id } });
       expect(updated?.status).toBe('PAUSED');
@@ -290,20 +377,20 @@ describe('Campaign execution operational controls — HTTP', () => {
 
       const res = await httpRequest(
         'POST',
-        `${baseUrl}/api/campaigns/${campaign.id}/execution/pause`,
+        `${baseUrl}/api/campaigns/${campaign.id}/execution/${execution.id}/pause`,
         { 'x-test-user-role': 'PRO' },
       );
 
       expect(res.statusCode).toBe(200);
-      expect(res.body.data.execution.status).toBe('PAUSED');
+      expect(res.body.data.status).toBe('PAUSED');
     });
 
     it('returns 403 for unauthorized role', async () => {
-      const { campaign } = await createCampaignWithExecution(['PENDING'], 'READY', 'RUNNING');
+      const { campaign, execution } = await createCampaignWithExecution(['PENDING'], 'READY', 'RUNNING');
 
       const res = await httpRequest(
         'POST',
-        `${baseUrl}/api/campaigns/${campaign.id}/execution/pause`,
+        `${baseUrl}/api/campaigns/${campaign.id}/execution/${execution.id}/pause`,
         { 'x-test-user-role': 'EDITOR' },
       );
 
@@ -312,11 +399,11 @@ describe('Campaign execution operational controls — HTTP', () => {
     });
 
     it('returns 401 when unauthenticated', async () => {
-      const { campaign } = await createCampaignWithExecution(['PENDING'], 'READY', 'RUNNING');
+      const { campaign, execution } = await createCampaignWithExecution(['PENDING'], 'READY', 'RUNNING');
 
       const res = await httpRequest(
         'POST',
-        `${baseUrl}/api/campaigns/${campaign.id}/execution/pause`,
+        `${baseUrl}/api/campaigns/${campaign.id}/execution/${execution.id}/pause`,
         { 'x-test-auth': 'deny' },
       );
 
@@ -325,11 +412,11 @@ describe('Campaign execution operational controls — HTTP', () => {
     });
 
     it('returns 409 when pausing a PENDING execution', async () => {
-      const { campaign } = await createCampaignWithExecution(['PENDING'], 'READY', 'PENDING');
+      const { campaign, execution } = await createCampaignWithExecution(['PENDING'], 'READY', 'PENDING');
 
       const res = await httpRequest(
         'POST',
-        `${baseUrl}/api/campaigns/${campaign.id}/execution/pause`,
+        `${baseUrl}/api/campaigns/${campaign.id}/execution/${execution.id}/pause`,
         { 'x-test-user-role': 'ADMIN' },
       );
 
@@ -340,7 +427,7 @@ describe('Campaign execution operational controls — HTTP', () => {
     it('returns 404 for unknown campaign', async () => {
       const res = await httpRequest(
         'POST',
-        `${baseUrl}/api/campaigns/00000000-0000-0000-0000-000000000000/execution/pause`,
+        `${baseUrl}/api/campaigns/00000000-0000-0000-0000-000000000000/execution/00000000-0000-0000-0000-000000000000/pause`,
         { 'x-test-user-role': 'ADMIN' },
       );
 
@@ -349,29 +436,29 @@ describe('Campaign execution operational controls — HTTP', () => {
     });
   });
 
-  describe('POST /:id/execution/resume', () => {
+  describe('POST /:id/execution/:executionId/resume', () => {
     it('resumes a PAUSED execution (ADMIN)', async () => {
       const { campaign, execution } = await createCampaignWithExecution(['PENDING'], 'READY', 'PAUSED');
 
       const res = await httpRequest(
         'POST',
-        `${baseUrl}/api/campaigns/${campaign.id}/execution/resume`,
+        `${baseUrl}/api/campaigns/${campaign.id}/execution/${execution.id}/resume`,
         { 'x-test-user-role': 'ADMIN' },
       );
 
       expect(res.statusCode).toBe(200);
-      expect(res.body.data.execution.status).toBe('RUNNING');
+      expect(res.body.data.status).toBe('RUNNING');
 
       const updated = await prisma.campaignExecution.findUnique({ where: { id: execution.id } });
       expect(updated?.status).toBe('RUNNING');
     });
 
     it('returns 403 for PRO on resume (ADMIN-only recovery)', async () => {
-      const { campaign } = await createCampaignWithExecution(['PENDING'], 'READY', 'PAUSED');
+      const { campaign, execution } = await createCampaignWithExecution(['PENDING'], 'READY', 'PAUSED');
 
       const res = await httpRequest(
         'POST',
-        `${baseUrl}/api/campaigns/${campaign.id}/execution/resume`,
+        `${baseUrl}/api/campaigns/${campaign.id}/execution/${execution.id}/resume`,
         { 'x-test-user-role': 'PRO' },
       );
 
@@ -380,11 +467,11 @@ describe('Campaign execution operational controls — HTTP', () => {
     });
 
     it('returns 403 for EDITOR on resume', async () => {
-      const { campaign } = await createCampaignWithExecution(['PENDING'], 'READY', 'PAUSED');
+      const { campaign, execution } = await createCampaignWithExecution(['PENDING'], 'READY', 'PAUSED');
 
       const res = await httpRequest(
         'POST',
-        `${baseUrl}/api/campaigns/${campaign.id}/execution/resume`,
+        `${baseUrl}/api/campaigns/${campaign.id}/execution/${execution.id}/resume`,
         { 'x-test-user-role': 'EDITOR' },
       );
 
@@ -393,11 +480,11 @@ describe('Campaign execution operational controls — HTTP', () => {
     });
 
     it('returns 401 when unauthenticated on resume', async () => {
-      const { campaign } = await createCampaignWithExecution(['PENDING'], 'READY', 'PAUSED');
+      const { campaign, execution } = await createCampaignWithExecution(['PENDING'], 'READY', 'PAUSED');
 
       const res = await httpRequest(
         'POST',
-        `${baseUrl}/api/campaigns/${campaign.id}/execution/resume`,
+        `${baseUrl}/api/campaigns/${campaign.id}/execution/${execution.id}/resume`,
         { 'x-test-auth': 'deny' },
       );
 
@@ -411,7 +498,7 @@ describe('Campaign execution operational controls — HTTP', () => {
 
       const res = await httpRequest(
         'POST',
-        `${baseUrl}/api/campaigns/${campaign.id}/execution/resume`,
+        `${baseUrl}/api/campaigns/${campaign.id}/execution/${execution.id}/resume`,
         { 'x-test-user-role': 'ADMIN' },
       );
 
@@ -428,7 +515,7 @@ describe('Campaign execution operational controls — HTTP', () => {
 
       const res = await httpRequest(
         'POST',
-        `${baseUrl}/api/campaigns/${campaign.id}/execution/resume`,
+        `${baseUrl}/api/campaigns/${campaign.id}/execution/${execution.id}/resume`,
         { 'x-test-user-role': 'ADMIN' },
       );
 
@@ -448,7 +535,7 @@ describe('Campaign execution operational controls — HTTP', () => {
       try {
         const res = await httpRequest(
           'POST',
-          `${baseUrl}/api/campaigns/${campaign.id}/execution/resume`,
+          `${baseUrl}/api/campaigns/${campaign.id}/execution/${execution.id}/resume`,
           { 'x-test-user-role': 'ADMIN' },
         );
 
@@ -464,16 +551,16 @@ describe('Campaign execution operational controls — HTTP', () => {
     });
 
     it('returns 409 when resuming a COMPLETED execution', async () => {
-      const { campaign } = await createCampaignWithExecution(['PENDING'], 'READY', 'COMPLETED');
+      const { campaign, execution } = await createCampaignWithExecution(['PENDING'], 'READY', 'COMPLETED');
 
       const res = await httpRequest(
         'POST',
-        `${baseUrl}/api/campaigns/${campaign.id}/execution/resume`,
+        `${baseUrl}/api/campaigns/${campaign.id}/execution/${execution.id}/resume`,
         { 'x-test-user-role': 'ADMIN' },
       );
 
       expect(res.statusCode).toBe(409);
-      expect(res.body.error.code).toBe('RESUME_ERROR');
+      expect(res.body.error.code).toBe('NOT_PAUSED');
     });
 
     it('preserves startedAt across pause/resume', async () => {
@@ -485,11 +572,11 @@ describe('Campaign execution operational controls — HTTP', () => {
         startedAt
       );
 
-      await httpRequest('POST', `${baseUrl}/api/campaigns/${campaign.id}/execution/pause`, {
+      await httpRequest('POST', `${baseUrl}/api/campaigns/${campaign.id}/execution/${execution.id}/pause`, {
         'x-test-user-role': 'ADMIN',
       });
 
-      const res = await httpRequest('POST', `${baseUrl}/api/campaigns/${campaign.id}/execution/resume`, {
+      const res = await httpRequest('POST', `${baseUrl}/api/campaigns/${campaign.id}/execution/${execution.id}/resume`, {
         'x-test-user-role': 'ADMIN',
       });
 
@@ -503,7 +590,7 @@ describe('Campaign execution operational controls — HTTP', () => {
     it('returns 404 for unknown campaign', async () => {
       const res = await httpRequest(
         'POST',
-        `${baseUrl}/api/campaigns/00000000-0000-0000-0000-000000000000/execution/resume`,
+        `${baseUrl}/api/campaigns/00000000-0000-0000-0000-000000000000/execution/00000000-0000-0000-0000-000000000000/resume`,
         { 'x-test-user-role': 'ADMIN' },
       );
 
@@ -823,6 +910,107 @@ describe('Campaign execution operational controls — HTTP', () => {
       }
       const unauth = await httpRequest('POST', `${baseUrl}/api/campaigns/${campaign.id}/execution/${exec.id}/allow-repeat`, { 'x-test-auth': 'deny' }, { confirm: true });
       expect(unauth.statusCode).toBe(401);
+    });
+  });
+
+  describe('Phase 10B.3I — allow-repeat functional side effects', () => {
+    it('ADMIN explicit confirmation sets allowRepeat on the correct execution and writes one REPEAT_AUTHORIZED', async () => {
+      const campaign = await prisma.campaign.create({ data: { name: 'allow-repeat-functional', status: 'READY' } });
+      const exec = await prisma.campaignExecution.create({
+        data: { campaignId: campaign.id, status: 'PAUSED', scheduledAt: new Date(), messageBody: 'b', allowRepeat: false },
+      });
+      const other = await prisma.campaignExecution.create({
+        data: { campaignId: campaign.id, status: 'PAUSED', scheduledAt: new Date(), messageBody: 'other', allowRepeat: false },
+      });
+      const auditBefore = await prisma.auditLog.count();
+
+      const res = await httpRequest(
+        'POST',
+        `${baseUrl}/api/campaigns/${campaign.id}/execution/${exec.id}/allow-repeat`,
+        { 'x-test-user-role': 'ADMIN' },
+        { confirm: true },
+      );
+
+      expect(res.statusCode).toBe(200);
+      expect(res.body.data).toMatchObject({ id: exec.id, allowRepeat: true });
+
+      const updated = await prisma.campaignExecution.findUnique({ where: { id: exec.id } });
+      const untouched = await prisma.campaignExecution.findUnique({ where: { id: other.id } });
+      expect(updated?.allowRepeat).toBe(true);
+      expect(untouched?.allowRepeat).toBe(false);
+
+      expect(await prisma.auditLog.count()).toBe(auditBefore + 1);
+      const audits = await prisma.auditLog.findMany({
+        where: { action: 'REPEAT_AUTHORIZED' },
+        orderBy: { createdAt: 'desc' },
+      });
+      expect(audits).toHaveLength(1);
+      expect(audits[0]?.actorUserId).toBe('test-user');
+      expect(JSON.parse(audits[0]?.metadata ?? '{}')).toMatchObject({
+        campaignId: campaign.id,
+        executionId: exec.id,
+        allowRepeat: true,
+      });
+    });
+
+    it('missing confirmation is rejected without changing the business record or audit', async () => {
+      const campaign = await prisma.campaign.create({ data: { name: 'allow-repeat-missing-confirm', status: 'READY' } });
+      const exec = await prisma.campaignExecution.create({
+        data: { campaignId: campaign.id, status: 'PAUSED', scheduledAt: new Date(), messageBody: 'b', allowRepeat: false },
+      });
+      const auditBefore = await prisma.auditLog.count();
+
+      const res = await httpRequest(
+        'POST',
+        `${baseUrl}/api/campaigns/${campaign.id}/execution/${exec.id}/allow-repeat`,
+        { 'x-test-user-role': 'ADMIN' },
+        {},
+      );
+
+      expect(res.statusCode).toBe(400);
+      expect(res.body.error.code).toBe('CONFIRMATION_REQUIRED');
+      expect((await prisma.campaignExecution.findUnique({ where: { id: exec.id } }))?.allowRepeat).toBe(false);
+      expect(await prisma.auditLog.count()).toBe(auditBefore);
+
+      const resFalse = await httpRequest(
+        'POST',
+        `${baseUrl}/api/campaigns/${campaign.id}/execution/${exec.id}/allow-repeat`,
+        { 'x-test-user-role': 'ADMIN' },
+        { confirm: false },
+      );
+      expect(resFalse.statusCode).toBe(400);
+      expect((await prisma.campaignExecution.findUnique({ where: { id: exec.id } }))?.allowRepeat).toBe(false);
+      expect(await prisma.auditLog.count()).toBe(auditBefore);
+    });
+
+    it('PRO, EDITOR and unauthenticated requests are denied without changing allowRepeat', async () => {
+      const campaign = await prisma.campaign.create({ data: { name: 'allow-repeat-denied', status: 'READY' } });
+      const exec = await prisma.campaignExecution.create({
+        data: { campaignId: campaign.id, status: 'PAUSED', scheduledAt: new Date(), messageBody: 'b', allowRepeat: false },
+      });
+
+      for (const role of ['PRO', 'EDITOR']) {
+        const res = await httpRequest(
+          'POST',
+          `${baseUrl}/api/campaigns/${campaign.id}/execution/${exec.id}/allow-repeat`,
+          { 'x-test-user-role': role },
+          { confirm: true },
+        );
+        expect(res.statusCode).toBe(403);
+      }
+
+      const unauth = await httpRequest(
+        'POST',
+        `${baseUrl}/api/campaigns/${campaign.id}/execution/${exec.id}/allow-repeat`,
+        { 'x-test-auth': 'deny' },
+        { confirm: true },
+      );
+      expect(unauth.statusCode).toBe(401);
+
+      expect((await prisma.campaignExecution.findUnique({ where: { id: exec.id } }))?.allowRepeat).toBe(false);
+      // The mocked auth middleware in this legacy harness does not write
+      // AUTHORIZATION_DENIED; the real middleware and exact audit deltas are
+      // asserted by campaignExecution.guardedRoutes.nonMutation.http.test.ts.
     });
   });
 });

@@ -15,6 +15,7 @@ import { rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { PrismaClient } from '@prisma/client';
+import { passwordFingerprint } from '../../config/session.config';
 
 type RegistryType = typeof import('../../services/whatsapp').whatsappProviderRegistry;
 
@@ -58,6 +59,7 @@ function mockRes(): any {
     body: null as any,
     status(code: number) { this.statusCode = code; return this; },
     json(body: any) { this.body = body; return this; },
+    clearCookie() { return this; },
   };
   return res;
 }
@@ -66,7 +68,9 @@ function reqWithSession(userId?: string, params: Record<string, string> = {}, bo
   return {
     params,
     body,
-    session: userId ? { userId } : {},
+    session: userId
+      ? { userId, passwordFingerprint: passwordFingerprint('unused'), destroy(cb: () => void) { cb(); } }
+      : {},
     ip: '127.0.0.1',
   } as any;
 }
@@ -139,6 +143,10 @@ describe('Phase 8B — Campaign Safety controller-level', () => {
       throw new Error(`Refusing to run against a non-temporary database path: ${databasePath}`);
     }
 
+    // Drop any module loaded before DATABASE_URL was configured so the Prisma
+    // singleton (config/db) binds to this disposable temp database.
+    vi.resetModules();
+
     execFileSync(
       process.execPath,
       [
@@ -207,6 +215,7 @@ describe('Phase 8B — Campaign Safety controller-level', () => {
       const spy = vi.spyOn(singletonPrisma.user, 'findUnique').mockResolvedValue({
         id: 'editor-user',
         role: 'EDITOR',
+        password: 'unused',
       } as any);
       try {
         const res = mockRes();
@@ -239,6 +248,7 @@ describe('Phase 8B — Campaign Safety controller-level', () => {
       const spy = vi.spyOn(singletonPrisma.user, 'findUnique').mockResolvedValue({
         id: 'editor-user',
         role: 'EDITOR',
+        password: 'unused',
       } as any);
       try {
         const res = mockRes();
@@ -281,6 +291,7 @@ describe('Phase 8B — Campaign Safety controller-level', () => {
       const spy = vi.spyOn(singletonPrisma.user, 'findUnique').mockResolvedValue({
         id: 'editor-user',
         role: 'EDITOR',
+        password: 'unused',
       } as any);
       try {
         const res = mockRes();
@@ -427,6 +438,7 @@ describe('Phase 8B — Campaign Safety controller-level', () => {
       const spy = vi.spyOn(singletonPrisma.user, 'findUnique').mockResolvedValue({
         id: 'editor-user',
         role: 'EDITOR',
+        password: 'unused',
       } as any);
       try {
         const res = mockRes();

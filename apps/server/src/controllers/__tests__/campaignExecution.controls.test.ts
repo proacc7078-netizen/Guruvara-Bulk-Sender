@@ -8,7 +8,7 @@
  * Run from the repository root:
  *   npx vitest run apps/server/src/controllers/__tests__/campaignExecution.controls.test.ts
  */
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -24,6 +24,16 @@ const databaseUrl = `file:${databasePath.replace(/\\/g, '/')}`;
 
 process.env.DATABASE_URL = databaseUrl;
 process.env.WHATSAPP_PROVIDER = 'none';
+
+// Isolate rerun from the real activity-triggered backup: the handler must not
+// depend on backup infrastructure being configured in this unit fixture.
+vi.mock('../../services/backup/backup.activity', () => ({
+  activityBackup: {
+    beforeExecution: async () => ({ ok: true }),
+    beforeDestructive: async () => ({ ok: true }),
+    schedule: () => {},
+  },
+}));
 
 // Declared at module scope, assigned in beforeAll after the env is configured.
 // This ensures the global Prisma singleton (config/db.ts) resolves to the

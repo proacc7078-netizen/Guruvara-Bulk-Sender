@@ -10,12 +10,13 @@
  * restoreGuard.service methods. No external services, no production server
  * process, no original database or backup.
  */
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
+import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { PrismaClient } from '@prisma/client';
+import type { PrismaClient } from '@prisma/client';
 import {
   beginRestore,
   enterRestoringPhase,
@@ -39,8 +40,16 @@ import { resolveBackupDirectory, isPathInside } from '../backup/backup.paths';
 // ---------------------------------------------------------------------------
 const testDirectory = __dirname;
 const repoRoot = path.resolve(testDirectory, '..', '..', '..', '..', '..');
-const databasePath = path.join(tmpdir(), `phase7b-restore-${process.pid}-${Date.now()}.db`);
-const databaseUrl = `file:${databasePath.replace(/\\/g, '/')}`;
+const setup = vi.hoisted(() => {
+  const tempRoot = (process.env.TMP || process.env.TEMP || process.env.TMPDIR || '/tmp').replace(/\\/g, '/');
+  const databasePath = `${tempRoot}/phase7b-restore-${process.pid}-${Date.now()}.db`;
+  const databaseUrl = `file:${databasePath}`;
+  process.env.DATABASE_URL = databaseUrl;
+  process.env.WHATSAPP_PROVIDER = 'none';
+  return { databasePath, databaseUrl };
+});
+const databasePath = setup.databasePath;
+const databaseUrl = setup.databaseUrl;
 
 const resolvedDbPath = path.resolve(databasePath);
 const protectedPrefixes = [
@@ -56,6 +65,55 @@ if (!resolvedDbPath.startsWith(tmpdir()) || isProtected) {
 // to the repo's storage/backups directory.
 const backupDir = path.join(tmpdir(), `phase7b-restore-backup-${process.pid}-${Date.now()}`);
 process.env.BACKUP_DIR = backupDir;
+
+vi.mock('../../config/db', async () => {
+  const { PrismaClient } = await import('@prisma/client');
+  const prisma = new PrismaClient({
+    datasources: { db: { url: setup.databaseUrl } },
+  });
+  return { prisma };
+});
+
+const protectedDatabases = [
+  path.resolve(repoRoot, 'prisma/data/japa.db'),
+  path.resolve(repoRoot, 'prisma/data/japa-before-phase1-20261210-221225.db'),
+] as const;
+
+const protectedHashes = new Map<string, string>();
+
+function sha256File(filePath: string): string {
+  return createHash('sha256').update(readFileSync(filePath)).digest('hex');
+}
+
+function verifyProtectedDatabases(): void {
+  for (const database of protectedDatabases) {
+    protectedHashes.set(database, sha256File(database).toLowerCase());
+  }
+}
+
+function assertProtectedDatabasesUnchanged(): void {
+  for (const database of protectedDatabases) {
+    if (sha256File(database).toLowerCase() !== protectedHashes.get(database)) {
+      throw new Error(`Protected database changed during the test: ${database}`);
+    }
+  }
+}
+
+async function assertActualDatasource(client: PrismaClient, expectedPath: string): Promise<void> {
+  const rows = await client.$queryRaw<Array<{ name: string; file: string }>>`PRAGMA database_list`;
+  const main = rows.find((row) => row.name === 'main');
+  if (!main?.file) throw new Error('Unable to determine the actual Prisma datasource path from PRAGMA database_list');
+  const actualPath = path.resolve(main.file);
+  const expectedResolvedPath = path.resolve(expectedPath);
+  if (actualPath.toLowerCase() !== expectedResolvedPath.toLowerCase()) {
+    throw new Error(`Refusing to run: Prisma datasource is ${actualPath}, expected ${expectedResolvedPath}`);
+  }
+  for (const row of rows) {
+    if (row.file && protectedDatabases.some((protectedPath) => row.file.toLowerCase().includes(protectedPath.toLowerCase()))) {
+      throw new Error(`Refusing to run: datasource references protected database ${row.file}`);
+    }
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Test DB lifecycle
@@ -133,12 +191,15 @@ async function seedExecutionWithRecipient() {
 }
 
 beforeAll(async () => {
-  if (!databasePath.startsWith(tmpdir())) {
+  const tempRoot = path.resolve(tmpdir()).replace(/\\/g, '/');
+  if (!databasePath.startsWith(tempRoot + '/')) {
     throw new Error(`Refusing to run against a non-temporary database path: ${databasePath}`);
   }
 
   process.env.DATABASE_URL = databaseUrl;
   process.env.WHATSAPP_PROVIDER = 'none';
+
+  verifyProtectedDatabases();
 
   execFileSync(
     process.execPath,
@@ -151,17 +212,27 @@ beforeAll(async () => {
     { cwd: repoRoot, env: { ...process.env, DATABASE_URL: databaseUrl }, stdio: 'inherit' },
   );
 
-  prisma = new PrismaClient({ datasources: { db: { url: databaseUrl } } });
+  const { prisma: mockedPrisma } = await import('../../config/db');
+  prisma = mockedPrisma;
+
+  await assertActualDatasource(prisma, databasePath);
+  assertProtectedDatabasesUnchanged();
 
   releaseRestore('phase7b-restore-reset');
 }, 120_000);
 
 beforeEach(async () => {
   await resetDatabase();
+  assertProtectedDatabasesUnchanged();
   resetRestoreGuardForTest();
 });
 
+afterEach(() => {
+  assertProtectedDatabasesUnchanged();
+});
+
 afterAll(async () => {
+  assertProtectedDatabasesUnchanged();
   if (prisma) await prisma.$disconnect();
   releaseRestore('phase7b-restore-afterall');
   try {

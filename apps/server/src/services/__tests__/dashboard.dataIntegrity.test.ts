@@ -289,9 +289,10 @@ describe('Phase 5 dashboard data integrity', () => {
     const progress = res.body.data.executionProgress.find(
       (p: any) => p.executionId === execution.id,
     );
-    // 2 sent in 30 min => 2/30 per minute. 2 pending => 2 / (2/30) = 30 minutes.
-    expect(progress.completionEstimate.minutesRemaining).toBe(30);
-    expect(progress.completionEstimate.text).toContain('30 min remaining');
+    // 2 sent in 30 min => 2/30 per minute. Remaining work = 2 pending + 1
+    // SENDING (in-flight) = 3 => 3 / (2/30) = 45 minutes.
+    expect(progress.completionEstimate.minutesRemaining).toBe(45);
+    expect(progress.completionEstimate.text).toContain('45 min remaining');
     expect(progress.currentlyProcessing).toBe(1);
     expect(progress.ambiguousRecipients).toBe(1);
 
@@ -327,6 +328,273 @@ describe('Phase 5 dashboard data integrity', () => {
 
     // Only the IST-day-19 send counts as today; the IST-day-18 send does not.
     expect(res.body.data.todayCounts.sentToday).toBe(1);
+
+    vi.useRealTimers();
+  });
+
+  it('counts RUNNING as in-flight remaining work (not Complete)', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-18T12:00:00Z'));
+
+    const { execution } = await makeExecutionWithRecipients(
+      ['SENT', 'PENDING', 'RUNNING'],
+      new Date('2026-12-18T10:00:00+05:30'),
+    );
+
+    const now = new Date();
+    await prisma.campaignExecutionRecipient.updateMany({
+      where: { executionId: execution.id, status: 'SENT' },
+      data: { sentAt: now },
+    });
+
+    const res = mockRes();
+    await getDashboardSummary({} as any, res);
+    expect(res.statusCode).toBe(200);
+
+    const progress = res.body.data.executionProgress.find(
+      (p: any) => p.executionId === execution.id,
+    );
+    // 1 sent in 30 min => 1/30 per minute. Remaining = 1 PENDING + 1 RUNNING = 2
+    // => 2 / (1/30) = 60 minutes. RUNNING is in-flight, so not Complete.
+    expect(progress.completionEstimate.minutesRemaining).toBe(60);
+    expect(progress.completionEstimate.text).toContain('60 min remaining');
+    expect(progress.currentlyProcessing).toBe(1);
+    expect(progress.completionEstimate.text).not.toBe('Complete');
+
+    vi.useRealTimers();
+  });
+
+  it('reports AMBIGUOUS-only outstanding recipients as unresolved, not Complete', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-18T12:00:00Z'));
+
+    const { execution } = await makeExecutionWithRecipients(
+      ['SENT', 'AMBIGUOUS', 'AMBIGUOUS'],
+      new Date('2026-12-18T10:00:00+05:30'),
+    );
+
+    const now = new Date();
+    await prisma.campaignExecutionRecipient.updateMany({
+      where: { executionId: execution.id, status: 'SENT' },
+      data: { sentAt: now },
+    });
+
+    const res = mockRes();
+    await getDashboardSummary({} as any, res);
+    expect(res.statusCode).toBe(200);
+
+    const progress = res.body.data.executionProgress.find(
+      (p: any) => p.executionId === execution.id,
+    );
+    expect(progress.completionEstimate.text).toBe('Unresolved — operator attention required');
+    expect(progress.completionEstimate.minutesRemaining).toBeNull();
+    expect(progress.completionEstimate.estimatedAt).toBeNull();
+    expect(progress.ambiguousRecipients).toBe(2);
+    expect(progress.completionEstimate.text).not.toBe('Complete');
+
+    vi.useRealTimers();
+  });
+
+  it('reports UNCERTAIN recipients as unresolved, not Complete', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-18T12:00:00Z'));
+
+    const { execution } = await makeExecutionWithRecipients(
+      ['SENT', 'UNCERTAIN'],
+      new Date('2026-12-18T10:00:00+05:30'),
+    );
+
+    const now = new Date();
+    await prisma.campaignExecutionRecipient.updateMany({
+      where: { executionId: execution.id, status: 'SENT' },
+      data: { sentAt: now },
+    });
+
+    const res = mockRes();
+    await getDashboardSummary({} as any, res);
+    expect(res.statusCode).toBe(200);
+
+    const progress = res.body.data.executionProgress.find(
+      (p: any) => p.executionId === execution.id,
+    );
+    expect(progress.completionEstimate.text).toBe('Unresolved — operator attention required');
+    expect(progress.completionEstimate.minutesRemaining).toBeNull();
+    expect(progress.uncertainRecipients).toBe(1);
+    expect(progress.completionEstimate.text).not.toBe('Complete');
+
+    vi.useRealTimers();
+  });
+
+  it('reports Completed with failures when only terminal failures remain', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-18T12:00:00Z'));
+
+    const { execution } = await makeExecutionWithRecipients(
+      ['SENT', 'FAILED', 'EXPIRED'],
+      new Date('2026-12-18T10:00:00+05:30'),
+    );
+
+    const now = new Date();
+    await prisma.campaignExecutionRecipient.updateMany({
+      where: { executionId: execution.id, status: 'SENT' },
+      data: { sentAt: now },
+    });
+
+    const res = mockRes();
+    await getDashboardSummary({} as any, res);
+    expect(res.statusCode).toBe(200);
+
+    const progress = res.body.data.executionProgress.find(
+      (p: any) => p.executionId === execution.id,
+    );
+    expect(progress.completionEstimate.text).toBe('Completed with failures');
+    expect(progress.completionEstimate.minutesRemaining).toBe(0);
+    expect(progress.failedRecipients).toBe(1);
+    expect(progress.expiredRecipients).toBe(1);
+    expect(progress.completionEstimate.text).not.toBe('Complete');
+
+    vi.useRealTimers();
+  });
+
+  it('reports Complete when all recipients are delivered', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-18T12:00:00Z'));
+
+    const { execution } = await makeExecutionWithRecipients(
+      ['SENT', 'DELIVERED', 'READ'],
+      new Date('2026-12-18T10:00:00+05:30'),
+    );
+
+    const now = new Date();
+    await prisma.campaignExecutionRecipient.updateMany({
+      where: { executionId: execution.id, status: 'SENT' },
+      data: { sentAt: now },
+    });
+
+    const res = mockRes();
+    await getDashboardSummary({} as any, res);
+    expect(res.statusCode).toBe(200);
+
+    const progress = res.body.data.executionProgress.find(
+      (p: any) => p.executionId === execution.id,
+    );
+    expect(progress.completionEstimate.text).toBe('Complete');
+    expect(progress.completionEstimate.minutesRemaining).toBe(0);
+    expect(progress.progressPercent).toBe(100);
+
+    vi.useRealTimers();
+  });
+
+  it('reports unavailable estimate when there is zero recent throughput', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-18T12:00:00Z'));
+
+    const { execution } = await makeExecutionWithRecipients(
+      ['PENDING', 'PENDING'],
+      new Date('2026-12-18T10:00:00+05:30'),
+    );
+
+    const res = mockRes();
+    await getDashboardSummary({} as any, res);
+    expect(res.statusCode).toBe(200);
+
+    const progress = res.body.data.executionProgress.find(
+      (p: any) => p.executionId === execution.id,
+    );
+    expect(progress.completionEstimate.text).toBe(
+      'Estimate unavailable — no provider-accepted sends in window',
+    );
+    expect(progress.completionEstimate.minutesRemaining).toBeNull();
+    expect(progress.completionEstimate.estimatedAt).toBeNull();
+    expect(progress.pendingRecipients).toBe(2);
+
+    vi.useRealTimers();
+  });
+
+  it('scales estimate proportionally with recipient count', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-18T12:00:00Z'));
+
+    // 10 pending, 10 sent in window => 10/30 per minute => 10 / (10/30) = 30 min
+    const statuses10 = Array(10).fill('PENDING').concat(Array(10).fill('SENT'));
+    const { execution: exec10 } = await makeExecutionWithRecipients(
+      statuses10,
+      new Date('2026-12-18T10:00:00+05:30'),
+    );
+    const now = new Date();
+    await prisma.campaignExecutionRecipient.updateMany({
+      where: { executionId: exec10.id, status: 'SENT' },
+      data: { sentAt: now },
+    });
+
+    // 5 pending, 10 sent in window => 10/30 per minute => 5 / (10/30) = 15 min
+    const statuses5 = Array(5).fill('PENDING').concat(Array(10).fill('SENT'));
+    const { execution: exec5 } = await makeExecutionWithRecipients(
+      statuses5,
+      new Date('2026-12-18T10:00:00+05:30'),
+    );
+    await prisma.campaignExecutionRecipient.updateMany({
+      where: { executionId: exec5.id, status: 'SENT' },
+      data: { sentAt: now },
+    });
+
+    const res10 = mockRes();
+    await getDashboardSummary({} as any, res10);
+    const p10 = res10.body.data.executionProgress.find(
+      (p: any) => p.executionId === exec10.id,
+    );
+    expect(p10.completionEstimate.minutesRemaining).toBe(30);
+
+    const res5 = mockRes();
+    await getDashboardSummary({} as any, res5);
+    const p5 = res5.body.data.executionProgress.find(
+      (p: any) => p.executionId === exec5.id,
+    );
+    expect(p5.completionEstimate.minutesRemaining).toBe(15);
+
+    vi.useRealTimers();
+  });
+
+  it('ignores future and missing sentAt timestamps for throughput', async () => {
+    vi.useFakeTimers();
+    const now = new Date('2026-12-18T12:00:00Z');
+    vi.setSystemTime(now);
+
+    const { execution } = await makeExecutionWithRecipients(
+      ['SENT', 'SENT', 'PENDING'],
+      new Date('2026-12-18T10:00:00+05:30'),
+    );
+
+    // One sentAt in the future, one missing (null): neither counts as recent throughput.
+    const futureSentAt = new Date(now.getTime() + 60 * 60 * 1000);
+    await prisma.campaignExecutionRecipient.updateMany({
+      where: { executionId: execution.id, status: 'SENT' },
+      data: { sentAt: futureSentAt },
+    });
+    await prisma.campaignExecutionRecipient.update({
+      where: {
+        executionId_recipientId: {
+          executionId: execution.id,
+          recipientId: (await prisma.campaignExecutionRecipient.findFirst({
+            where: { executionId: execution.id, status: 'SENT' },
+          }))!.recipientId,
+        },
+      },
+      data: { sentAt: null },
+    });
+
+    const res = mockRes();
+    await getDashboardSummary({} as any, res);
+    expect(res.statusCode).toBe(200);
+
+    const progress = res.body.data.executionProgress.find(
+      (p: any) => p.executionId === execution.id,
+    );
+    // No valid recent sends => rate 0 => estimate unavailable.
+    expect(progress.completionEstimate.text).toBe(
+      'Estimate unavailable — no provider-accepted sends in window',
+    );
+    expect(progress.completionEstimate.minutesRemaining).toBeNull();
 
     vi.useRealTimers();
   });

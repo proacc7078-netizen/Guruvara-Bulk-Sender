@@ -3,6 +3,7 @@ import { PrismaClient } from '@prisma/client';
 import { ExecutionQueueWorker } from '../apps/server/src/services/executionQueueWorker';
 import { whatsappProviderRegistry } from '../apps/server/src/services/whatsapp';
 import { createSuccessfulMock } from '../apps/server/src/services/whatsapp/mockWhatsAppAdapter';
+import { createExecutionSnapshot } from '../apps/server/src/utils/campaignExecution.util';
 import { execSync } from 'child_process';
 import * as path from 'path';
 import * as os from 'os';
@@ -42,15 +43,22 @@ describe('Worker startup-dispatch integration', () => {
     await prisma.campaign.update({ where: { id: campaign.id }, data: { messageId: message.id } });
     const recipient = await prisma.recipient.create({ data: { name: 'r', whatsappNumber: '9999999999', normalizedPhone: '9999999999', source: 'manual', consentStatus: 'GRANTED' } });
     await prisma.campaignRecipient.create({ data: { campaignId: campaign.id, recipientId: recipient.id } });
-    const exec = await prisma.campaignExecution.create({
-      data: { campaignId: campaign.id, status: 'RUNNING', scheduledAt: new Date(), startedAt: new Date(), messageBody: 'hi', messageId: message.id },
+    await prisma.campaignSchedule.create({
+      data: { campaignId: campaign.id, scheduledAt: new Date(Date.now() - 60_000), timezone: 'Asia/Kolkata', status: 'SCHEDULED' },
     });
-    await prisma.campaignExecutionRecipient.create({ data: { executionId: exec.id, recipientId: recipient.id, whatsappNumber: '9999999999', name: 'r' } });
+
+    const snapshot = await createExecutionSnapshot(prisma, campaign.id, { now: new Date() });
+    expect(snapshot.ok).toBe(true);
+    if (!snapshot.ok) throw new Error(snapshot.error.message);
+    expect(snapshot.execution.status).toBe('PENDING');
+    expect(snapshot.execution.startedAt).toBeNull();
 
     await worker.processCycle();
-    const updated = await prisma.campaignExecution.findUnique({ where: { id: exec.id } });
-    expect(['RUNNING','COMPLETED']).toContain(updated?.status);
-    const recip = await prisma.campaignExecutionRecipient.findFirst({ where: { executionId: exec.id } });
+    const updated = await prisma.campaignExecution.findUnique({ where: { id: snapshot.execution.id } });
+    expect(updated?.status).toBe('COMPLETED');
+    expect(updated?.startedAt).not.toBeNull();
+    const recip = await prisma.campaignExecutionRecipient.findFirst({ where: { executionId: snapshot.execution.id } });
     expect(recip?.status).toBe('SENT');
+    expect(recip?.providerMessageId).toBeTruthy();
   });
 });

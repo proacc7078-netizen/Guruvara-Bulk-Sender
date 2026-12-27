@@ -245,6 +245,9 @@ describe('Phase 4.4 restore guard', () => {
     process.env.DATABASE_URL = databaseUrl;
     process.env.BACKUP_DIR = backupDir;
     process.env.WHATSAPP_PROVIDER = 'none';
+    // Disposable encryption key for the new encrypted backup format; never a production key.
+    process.env.BACKUP_ENCRYPTION_MASTER_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+    delete process.env.BACKUP_ENCRYPTION_MASTER_KEY_PREVIOUS;
     process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN = 'phase44-verify-token';
     process.env.WHATSAPP_APP_SECRET = META_APP_SECRET;
     process.env.WHATSAPP_OPENWA_WEBHOOK_SECRET = OPENWA_SECRET;

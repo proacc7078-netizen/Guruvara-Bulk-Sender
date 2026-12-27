@@ -8,13 +8,14 @@
  * reconciliation with contradictory-evidence audit, and the manual-send
  * safeguards. Isolated temp SQLite + fake adapter; WHATSAPP_PROVIDER=none.
  */
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { PrismaClient } from '@prisma/client';
 import type { SendResult } from '../whatsapp/types';
+import { passwordFingerprint } from '../../config/session.config';
 
 type DeliveryModule = typeof import('../executionDelivery.service');
 type WorkerModule = typeof import('../executionQueueWorker');
@@ -161,6 +162,9 @@ function mockRes(): any {
       this.body = body;
       return this;
     },
+    clearCookie() {
+      return this;
+    },
   };
   return res;
 }
@@ -181,6 +185,10 @@ describe('Phase 3 settlement / recovery / reconciliation', () => {
     }
     process.env.DATABASE_URL = databaseUrl;
     process.env.WHATSAPP_PROVIDER = 'none';
+
+    // Drop any module loaded before DATABASE_URL was configured so the Prisma
+    // singleton (config/db) binds to this disposable temp database.
+    vi.resetModules();
 
     execFileSync(
       process.execPath,
@@ -427,7 +435,7 @@ describe('Phase 3 settlement / recovery / reconciliation', () => {
     const req: any = {
       params: { executionId: seeded.executionId, recipientId: seeded.recipientId },
       body: { decision: 'FAILED', note: 'verified not delivered in provider console' },
-      session: { userId: adminId },
+      session: { userId: adminId, passwordFingerprint: passwordFingerprint('unused'), destroy(cb: () => void) { cb(); } },
       ip: '127.0.0.1',
     };
     const res = mockRes();
@@ -464,7 +472,7 @@ describe('Phase 3 settlement / recovery / reconciliation', () => {
     const req: any = {
       params: { executionId: seeded.executionId, recipientId: seeded.recipientId },
       body: { decision: 'DELIVERED', note: 'confirmed in provider console' },
-      session: { userId: adminId },
+      session: { userId: adminId, passwordFingerprint: passwordFingerprint('unused'), destroy(cb: () => void) { cb(); } },
       ip: '127.0.0.1',
     };
     const res = mockRes();
@@ -588,14 +596,14 @@ describe('Phase 3 settlement / recovery / reconciliation', () => {
     const guard = authMiddleware.requireRole('ADMIN' as any, 'PRO' as any);
 
     let nextCalled = false;
-    await guard({ session: { userId: pro.id } } as any, mockRes(), (() => {
+    await guard({ session: { userId: pro.id, passwordFingerprint: passwordFingerprint('unused'), destroy(cb: () => void) { cb(); } } } as any, mockRes(), (() => {
       nextCalled = true;
     }) as any);
     expect(nextCalled).toBe(true);
 
     const deniedRes = mockRes();
     let deniedNext = false;
-    await guard({ session: { userId: viewer.id } } as any, deniedRes, (() => {
+    await guard({ session: { userId: viewer.id, passwordFingerprint: passwordFingerprint('unused'), destroy(cb: () => void) { cb(); } } } as any, deniedRes, (() => {
       deniedNext = true;
     }) as any);
     expect(deniedNext).toBe(false);

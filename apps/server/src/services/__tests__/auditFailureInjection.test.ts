@@ -15,12 +15,13 @@
  *
  * Isolated temp SQLite, fake adapter via registry seam, WHATSAPP_PROVIDER=none.
  */
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { PrismaClient } from '@prisma/client';
+import { passwordFingerprint } from '../../config/session.config';
 import type { SendResult } from '../whatsapp/types';
 
 type DeliveryModule = typeof import('../executionDelivery.service');
@@ -192,6 +193,7 @@ describe('Phase 4.1 audit failure injection', () => {
     }
     process.env.DATABASE_URL = databaseUrl;
     process.env.WHATSAPP_PROVIDER = 'none';
+    vi.resetModules();
 
     execFileSync(
       process.execPath,
@@ -320,7 +322,7 @@ describe('Phase 4.1 audit failure injection', () => {
     const makeReq = () => ({
       params: { executionId: seeded.executionId, recipientId: seeded.recipientId },
       body: { decision: 'FAILED', note: 'operator verified non-delivery' },
-      session: { userId: adminId },
+      session: { userId: adminId, passwordFingerprint: passwordFingerprint('unused') },
       ip: '127.0.0.1',
     });
 
@@ -374,7 +376,7 @@ describe('Phase 4.1 audit failure injection', () => {
       {
         params: { executionId: seeded.executionId, recipientId: seeded.recipientId },
         body: { decision: 'FAILED', note: 'verified not delivered in provider console' },
-        session: { userId: adminId },
+        session: { userId: adminId, passwordFingerprint: passwordFingerprint('unused') },
         ip: '127.0.0.1',
       } as any,
       res
